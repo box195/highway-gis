@@ -171,21 +171,72 @@ function mountKakao(container, options={}) {
   async function loadNaverPublished(force=false){
     if(naverLoading)return naverLoading;
     if(naverLoaded&&!force)return;
+    if(naverWriteBusy)throw Error('저장 중에는 새로고침할 수 없습니다.');
+    if(tokenOK(naverWriteToken)){const task=(async()=>replacePublished(decodeGitHubFile(await githubNaverRequest('GET',naverWriteToken))))();naverLoading=task;try{await task;}finally{if(naverLoading===task)naverLoading=null;}return;}
     const task=(async()=>{const r=await fetch(new URL('./data/'+NAVER_FILE,document.baseURI),{cache:'no-store',credentials:'same-origin'});if(!r.ok)throw Error('GitHub 공용 링크 조회 실패 ('+r.status+')');const raw=await r.text();if(raw.length>8*1024*1024)throw Error('공용 링크 파일 용량 초과');const next=parseNaverFile(JSON.parse(raw));naverPublished.clear();for(const [k,v] of next)naverPublished.set(k,v);naverLoaded=true;})();
     naverLoading=task;try{await task;}finally{if(naverLoading===task)naverLoading=null;}
   }
   function localNaverShare(k){if(naverMemory.has(k))return naverMemory.get(k);try{const raw=localStorage.getItem(NAVER_PREF+k);return raw==='null'?null:naverShareURL(raw)||undefined;}catch{return undefined;}}
-  function mergedNaverLinks(){
-    if(!naverLoaded)throw Error('공용 링크를 먼저 불러오세요.');
-    const out=new Map(naverPublished),keys=new Set(naverMemory.keys());
-    try{for(let i=0;i<localStorage.length;i++){const k=localStorage.key(i);if(k?.startsWith(NAVER_PREF))keys.add(k.slice(NAVER_PREF.length));}}catch{}
-    for(const k of keys){if(!validNaverId(k))continue;const v=localNaverShare(k);if(v===null)out.delete(k);else if(v)out.set(k,v);}
-    return Array.from(out.entries()).sort((a,b)=>a[0].localeCompare(b[0]));
+  // Repository-scoped token lives in page memory only; never persist it.
+  const NAVER_API='https://api.github.com/repos/box195/highway-gis/contents/data/'+NAVER_FILE;
+  let naverWriteToken='',naverWriteBusy=false;
+  function tokenOK(t){return typeof t==='string'&&/^github_pat_[A-Za-z0-9_]{20,250}$/.test(t);}
+  function githubError(status){
+    if(status===401){naverWriteToken='';return Error('인증이 만료되었거나 토큰이 잘못되었습니다. 다시 연결하세요.');}
+    if(status===403||status===404)return Error('GitHub 저장 권한을 확인하세요. highway-gis 저장소의 Contents: Read and write 권한이 필요합니다.');
+    if(status===409||status===422)return Error('동시 수정 충돌 또는 저장 거부 · 다시 시도하세요.');
+    return Error('GitHub 요청 실패 ('+status+')');
   }
-  function downloadNaverLinks(){
-    const links=mergedNaverLinks(),text=JSON.stringify({version:1,links},null,2)+'\n';
-    parseNaverFile(JSON.parse(text));const url=URL.createObjectURL(new Blob([text],{type:'application/json'})),a=document.createElement('a');
-    a.href=url;a.download=NAVER_FILE;document.body.append(a);a.click();a.remove();setTimeout(()=>URL.revokeObjectURL(url),10000);return links.length;
+  async function githubNaverRequest(method,token,body){
+    const opts={method,cache:'no-store',credentials:'omit',redirect:'error',headers:{Accept:'application/vnd.github+json','X-GitHub-Api-Version':'2022-11-28',Authorization:'Bearer '+token}};
+    if(body){opts.headers['Content-Type']='application/json';opts.body=JSON.stringify(body);}
+    let r;try{r=await fetch(NAVER_API+(method==='GET'?'?ref=main':''),opts);}catch{throw Error('GitHub 연결 실패 · 네트워크를 확인하세요.');}
+    if(!r.ok)throw githubError(r.status);
+    return r.json();
+  }
+  function decodeGitHubFile(file){
+    if(file?.encoding!=='base64'||typeof file.content!=='string'||file.content.length>12*1024*1024||!/^([a-f0-9]{40})$/.test(file.sha))throw Error('GitHub 파일 형식 오류 또는 용량 초과');
+    const bytes=Uint8Array.from(atob(file.content.replace(/\s/g,'')),c=>c.charCodeAt(0));
+    return parseNaverFile(JSON.parse(new TextDecoder('utf-8',{fatal:true}).decode(bytes)));
+  }
+  function encodeGitHubFile(links){
+    const raw=JSON.stringify({version:1,links:Array.from(links).sort((a,b)=>a[0].localeCompare(b[0]))},null,2)+'\n';
+    parseNaverFile(JSON.parse(raw));
+    const bytes=new TextEncoder().encode(raw);if(bytes.length>900000)throw Error('GitHub 링크 파일 용량 한도 초과');
+    let binary='';for(let i=0;i<bytes.length;i+=8192)binary+=String.fromCharCode(...bytes.subarray(i,i+8192));return btoa(binary);
+  }
+  function replacePublished(map){naverPublished.clear();for(const [k,v] of map)naverPublished.set(k,v);naverLoaded=true;}
+  function dropLocalIf(k,v){
+    if(localNaverShare(k)!==v)return;
+    naverMemory.delete(k);try{localStorage.removeItem(NAVER_PREF+k);}catch{naverMemory.set(k,v);}
+  }
+  function collectLocalLinks(){
+    const keys=new Set(naverMemory.keys());
+    try{for(let i=0;i<localStorage.length;i++){const k=localStorage.key(i);if(k?.startsWith(NAVER_PREF))keys.add(k.slice(NAVER_PREF.length));}}catch{}
+    const out=new Map();for(const k of keys){if(!validNaverId(k))continue;const v=localNaverShare(k);if(v===null||v)out.set(k,v);}
+    return out;
+  }
+  async function commitNaver(task){
+    if(naverWriteBusy)throw Error('다른 저장이 진행 중입니다.');
+    if(!tokenOK(naverWriteToken))throw Error('GitHub 편집 인증이 필요합니다.');
+    naverWriteBusy=true;const token=naverWriteToken;
+    try{
+      if(naverLoading)try{await naverLoading;}catch{}
+      const file=await githubNaverRequest('GET',token),fresh=decodeGitHubFile(file);
+      const next=new Map(fresh),applied=new Map();let skipped=0;
+      if(task.kind==='one'){
+        if(!validNaverId(task.key)||(task.value!==null&&!naverShareURL(task.value)))throw Error('시설 또는 링크 오류');
+        if(task.value===null)next.delete(task.key);else next.set(task.key,task.value);
+        applied.set(task.key,task.value);
+      }else if(task.kind==='migrate'){
+        for(const [k,v] of collectLocalLinks()){if(v===null||fresh.has(k)){if(v!==null&&fresh.get(k)===v)applied.set(k,v);else skipped++;continue;}next.set(k,v);applied.set(k,v);}
+      }else throw Error('지원하지 않는 저장 작업');
+      const changed=next.size!==fresh.size||Array.from(next).some(([k,v])=>fresh.get(k)!==v);
+      let commit=null;
+      if(changed){const result=await githubNaverRequest('PUT',token,{message:'Update Naver streetview links',content:encodeGitHubFile(next),sha:file.sha,branch:'main'});commit=result?.commit?.sha;if(!/^[a-f0-9]{40}$/.test(commit||''))throw Error('커밋 결과 확인 실패 · 다시 조회하세요.');}
+      replacePublished(next);for(const [k,v] of applied)dropLocalIf(k,v);
+      return {commit,applied:applied.size,skipped,total:next.size};
+    }finally{naverWriteBusy=false;}
   }
   function naverShareURL(value){
     if(typeof value!=='string'||value.length>4096)return null;
@@ -241,9 +292,9 @@ function mountKakao(container, options={}) {
     const target={lat:Number(item.lat),lng:Number(item.lng)};
     if(item.lat==null||item.lng==null||String(item.lat).trim()===''||String(item.lng).trim()===''||!targetOK(target))return;
     let key=null;try{key=identityIndex(AppState.loadedDataPacks).key(item);}catch{}
-    const section=document.createElement('section');section.dataset.streetviewVersion='v044-live';section.style.cssText='padding:9px;border:1px solid #475569;border-radius:10px;background:#0f172a;color:#e2e8f0';body.prepend(section);
+    const section=document.createElement('section');section.dataset.streetviewVersion='v045-live';section.style.cssText='padding:9px;border:1px solid #475569;border-radius:10px;background:#0f172a;color:#e2e8f0';body.prepend(section);
     const a={section,controller:null,adapter:null,observer:null,seq:0,busy:false,available:false};active=a;
-    const head=create('div','거리뷰 · v0.4.4',section);head.style.cssText='font-weight:700;color:#67e8f9;font-size:13px';
+    const head=create('div','거리뷰 · v0.4.5',section);head.style.cssText='font-weight:700;color:#67e8f9;font-size:13px';
     const note=create('p','거리뷰 버튼을 누르면 선택한 위치가 해당 지도 서비스에 전송됩니다. 외부 조회가 승인된 시설만 사용하세요. 카카오: 내장 영상 / 네이버: 저장한 거리뷰 또는 지도. 공용 링크는 GitHub에 공개됩니다.',section);note.style.cssText='margin:4px 0;color:#cbd5e1;font-size:11px';
     const row=create('div','',section);row.style.cssText='display:flex;flex-wrap:wrap;gap:2px';
     const panel=create('div','',section);panel.hidden=true;
@@ -285,19 +336,51 @@ function mountKakao(container, options={}) {
     naverHelp.style.cssText='font-size:11px;color:#cbd5e1';
     const naverInput=create('input','',naverForm);naverInput.type='url';naverInput.placeholder='네이버 거리뷰 공유 URL';naverInput.autocomplete='off';naverInput.spellcheck=false;naverInput.setAttribute('aria-label','네이버 거리뷰 공유 URL');naverInput.style.cssText='width:100%;max-width:100%;padding:7px;color:#fff;background:#020617;border:1px solid #64748b;border-radius:5px';
     const naverState=create('p','',naverForm);naverState.setAttribute('role','status');naverState.style.cssText='font-size:11px;overflow-wrap:anywhere';
-    function refreshNaver(){naverOpen.textContent=getNaverShare(key)?'네이버 저장 거리뷰 ↗':'네이버 지도 ↗';naverEdit.textContent=getNaverShare(key)?'네이버 시점 변경':'네이버 시점 저장';naverEdit.disabled=!key;naverRemove.disabled=!getNaverShare(key);naverOpen.title=getNaverShare(key)?'저장한 네이버 공유 링크 열기':'처음에는 지도에서 거리뷰 위치를 선택하세요';}
-    button('공유 링크 저장',()=>{if(!key||!naverShareURL(naverInput.value)){naverState.textContent='네이버 거리뷰 공유 주소(https://map.naver.com/p… 또는 https://naver.me/…)를 확인하세요.';return;}const durable=saveNaverShare(key,naverInput.value);naverInput.value='';naverState.textContent=durable?'로컬 저장 완료 · 공용으로 반영하려면 GitHub 저장 파일을 내려받아 커밋하세요.':'임시 저장 완료 · 브라우저 저장소 사용 불가';refreshNaver();},naverForm);
+    let pendingTask=null,uiBusy=false;
+    function refreshNaver(){
+      const link=getNaverShare(key),local=key?localNaverShare(key):undefined,dirty=local!==undefined&&local!==(naverPublished.get(key)||null);
+      naverOpen.textContent=link?(dirty?'네이버 임시 거리뷰 ↗':'네이버 저장 거리뷰 ↗'):'네이버 지도 ↗';
+      naverEdit.textContent=link?'네이버 시점 변경':'네이버 시점 저장';naverEdit.disabled=!key;
+      naverRemove.disabled=!key||!link||uiBusy;
+      naverSave.disabled=!key||uiBusy;naverRetry.disabled=!key||local===undefined||uiBusy;
+      naverSync.disabled=uiBusy;naverMigrate.disabled=uiBusy;naverConnect.disabled=uiBusy;naverDisconnect.disabled=uiBusy||!naverWriteToken;
+      naverAuthLabel.textContent=naverWriteToken?'GitHub 인증 입력됨 · 이 페이지에서만 유지':'GitHub 편집 미인증';
+      naverOpen.title=link?'저장한 네이버 공유 링크 열기':'처음에는 지도에서 거리뷰 위치를 선택하세요';
+    }
+    async function runNaver(task){
+      if(uiBusy)return;
+      pendingTask=task;
+      if(!tokenOK(naverWriteToken)){authBox.hidden=false;naverState.textContent='GitHub에 반영하려면 아래 편집 인증을 한 번 입력하세요.';tokenInput.focus();refreshNaver();return;}
+      uiBusy=true;refreshNaver();naverState.textContent='GitHub 저장 중…';
+      try{
+        const result=await commitNaver(task);pendingTask=null;
+        if(active===a){naverInput.value='';naverState.textContent=(result.commit?'GitHub 저장 완료 · '+result.commit.slice(0,7):'GitHub에 동일한 내용이 저장되어 있음')+' · 공용 '+result.total+'개'+(result.skipped?' · 기존 공용 링크 충돌/삭제 '+result.skipped+'개 건너뜀':'');}
+      }catch(e){if(active===a){naverState.textContent=(e?.message||'GitHub 저장 실패')+' · 미반영 변경은 로컬에 유지됩니다.';if(!naverWriteToken)authBox.hidden=false;}}
+      finally{uiBusy=false;if(active===a)refreshNaver();}
+    }
+    const naverSave=button('GitHub에 시점 저장',()=>{
+      const v=naverShareURL(naverInput.value);
+      if(!key||!v){naverState.textContent='네이버 거리뷰 공유 주소를 확인하세요.';return;}
+      if(uiBusy)return;
+      saveNaverShare(key,v);void runNaver({kind:'one',key,value:v});
+    },naverForm);
     button('새 위치 지도 ↗',()=>root.open(naverMapURL,'_blank','noopener,noreferrer'),naverForm);
-    const naverRemove=button('저장 링크 해제',()=>{const durable=clearNaverShare(key);naverInput.value='';naverState.textContent=durable?'저장 링크 해제 완료':'이 페이지에서만 해제됨 · 브라우저 저장소 확인 필요';refreshNaver();},naverForm);
-    button('닫기',()=>{naverForm.hidden=true;naverInput.value='';},naverForm);
-    refreshNaver();
+    const naverRemove=button('시점 해제',()=>{if(!key||uiBusy)return;clearNaverShare(key);void runNaver({kind:'one',key,value:null});},naverForm);
+    const naverRetry=button('미반영 시점 다시 저장',()=>{const v=localNaverShare(key);if(key&&v!==undefined)void runNaver({kind:'one',key,value:v});},naverForm);
+    const naverMigrate=button('기존 로컬 링크 일괄 반영',()=>void runNaver({kind:'migrate'}),naverForm);
     const naverSync=button('공용 링크 새로고침',()=>void syncNaver(true),naverForm);
-    const naverDownload=button('GitHub 저장 파일 받기',()=>void publishNaver(),naverForm);
-    button('GitHub 업로드 ↗',()=>root.open('https://github.com/box195/highway-gis/upload/main/data','_blank','noopener,noreferrer'),naverForm);
-    const naverPublicNote=create('p','공용 파일에는 시설 식별자와 네이버 링크가 암호화 없이 저장됩니다. 링크 삭제 후에도 GitHub 기록에 남을 수 있습니다. 내려받은 naver-streetview-links.json을 그대로 업로드하고 커밋하세요. 기존 공용 링크와 현재 브라우저의 저장·해제 사항을 합칩니다.',naverForm);
-    naverPublicNote.style.cssText='font-size:11px;color:#fbbf24';
-    async function syncNaver(force=false){naverSync.disabled=true;try{await loadNaverPublished(force);if(active===a){refreshNaver();naverState.textContent='GitHub 공용 링크 '+naverPublished.size+'개 확인 · 로컬 수정 우선';}}catch(e){if(active===a)naverState.textContent=e.message||'공용 링크 조회 실패';}finally{naverSync.disabled=false;}}
-    async function publishNaver(){naverDownload.disabled=true;try{await loadNaverPublished(true);const n=downloadNaverLinks();if(active===a)naverState.textContent='공용 링크 '+n+'개 저장 파일 생성 완료 · GitHub 업로드에서 커밋하세요.';}catch(e){if(active===a)naverState.textContent=e.message||'공용 파일 생성 실패';}finally{naverDownload.disabled=false;}}
+    const naverConnect=button('GitHub 편집 인증',()=>{authBox.hidden=!authBox.hidden;if(!authBox.hidden)tokenInput.focus();},naverForm);
+    const naverDisconnect=button('인증 해제',()=>{if(uiBusy||naverWriteBusy)return;naverWriteToken='';tokenInput.value='';refreshNaver();},naverForm);
+    const naverAuthLabel=create('p','',naverForm);naverAuthLabel.style.cssText='font-size:11px;color:#94a3b8';
+    const authBox=create('div','',naverForm);authBox.hidden=true;authBox.style.cssText='margin:5px 0;padding:6px;border:1px solid #64748b;border-radius:5px';
+    const authHelp=create('p','Fine-grained 토큰을 highway-gis 저장소 하나에만 발급하고 Contents: Read and write 권한을 지정하세요. 짧은 만료 기간을 권장합니다. 토큰은 이 페이지 메모리에만 유지되며 새로고침하면 다시 입력해야 합니다. 링크 조회에는 인증이 필요 없습니다.',authBox);authHelp.style.cssText='font-size:11px;color:#cbd5e1';
+    button('GitHub 토큰 발급 ↗',()=>root.open('https://github.com/settings/personal-access-tokens/new','_blank','noopener,noreferrer'),authBox);
+    const tokenInput=create('input','',authBox);tokenInput.type='password';tokenInput.autocomplete='off';tokenInput.spellcheck=false;tokenInput.placeholder='github_pat_…';tokenInput.setAttribute('aria-label','GitHub 편집용 토큰');tokenInput.style.cssText='width:100%;max-width:100%;padding:7px;color:#fff;background:#020617;border:1px solid #64748b;border-radius:5px';
+    button('인증 입력 완료',()=>{if(uiBusy||naverWriteBusy)return;const token=tokenInput.value.trim();tokenInput.value='';if(!tokenOK(token)){naverState.textContent='Fine-grained 토큰(github_pat_…)을 입력하세요.';return;}naverWriteToken=token;authBox.hidden=true;refreshNaver();if(pendingTask)void runNaver(pendingTask);else naverState.textContent='인증 정보 입력 완료 · 저장할 때 권한을 확인합니다.';},authBox);
+    const naverPublicNote=create('p','저장 시 시설 식별자와 링크가 공개 GitHub에 바로 커밋됩니다. 삭제 후에도 기록에 남을 수 있습니다. 일괄 반영은 기존 공용 링크를 덮어쓰지 않습니다.',naverForm);naverPublicNote.style.cssText='font-size:11px;color:#fbbf24';
+    button('닫기',()=>{naverForm.hidden=true;naverInput.value='';tokenInput.value='';},naverForm);
+    async function syncNaver(force=false){naverSync.disabled=true;try{await loadNaverPublished(force);if(active===a){refreshNaver();naverState.textContent='GitHub 공용 링크 '+naverPublished.size+'개 확인';}}catch(e){if(active===a)naverState.textContent=e.message||'공용 링크 조회 실패';}finally{if(active===a)refreshNaver();}}
+    refreshNaver();
     void syncNaver();
     const save=button('현재 시야 저장',()=>{if(!key||!a.available)return;const cur=a.adapter?.getView();if(!cur){status.textContent='시야를 다시 확인하세요.';return;}const persisted=saveAngle(key,cur.view);visited.set(key,cur.panoId);status.textContent=persisted?'사용자 각도 저장 완료 (이 브라우저)':'임시 각도 저장 완료 (브라우저 저장 실패)';update();},actions);
     const restore=button('저장 시야 복원',()=>select(true),actions);
@@ -314,7 +397,7 @@ function mountKakao(container, options={}) {
     root.showDetailDrawer=function(type,item){close();const result=show.apply(this,arguments);try{attach(type,item);}catch{}return result;};
     root.closeDetailDrawer=function(){close();return hide.apply(this,arguments);};
     root.addEventListener('highway:datachange',close);root.addEventListener('pagehide',close);
-    root.HighwayStreetviewLive=Object.freeze({version:'v044-live',close});
+    root.HighwayStreetviewLive=Object.freeze({version:'v045-live',close});
   }
   if(document.readyState==='loading')document.addEventListener('DOMContentLoaded',install,{once:true});else install();
 })(globalThis);
