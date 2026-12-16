@@ -158,6 +158,20 @@ function mountKakao(container, options={}) {
 }
   // Keep only a user-selected viewing angle; resolve a new pano through the official SDK on every open.
   const PREF='highway.streetview.kakao.angle.v1:';
+  const NAVER_PREF='highway.streetview.naver.share.v1:',naverMemory=new Map();
+  function naverShareURL(value){
+    if(typeof value!=='string'||value.length>4096)return null;
+    try{
+      const u=new URL(value.trim());
+      if(u.protocol!=='https:'||u.username||u.password||u.port)return null;
+      if(u.hostname==='map.naver.com'&&/^\/p(?:\/|$)/.test(u.pathname)&&u.searchParams.get('p')?.trim())return u.href;
+      if(u.hostname==='naver.me'&&/^\/[a-zA-Z0-9]+\/?$/.test(u.pathname)&&!u.search&&!u.hash)return u.href;
+    }catch{}
+    return null;
+  }
+  function getNaverShare(k){if(!k)return null;if(naverMemory.has(k))return naverMemory.get(k);try{return naverShareURL(localStorage.getItem(NAVER_PREF+k));}catch{return null;}}
+  function saveNaverShare(k,url){const v=naverShareURL(url);if(!k||!v)return false;naverMemory.set(k,v);try{localStorage.setItem(NAVER_PREF+k,v);return true;}catch{return false;}}
+  function clearNaverShare(k){if(!k)return false;try{localStorage.removeItem(NAVER_PREF+k);naverMemory.delete(k);return true;}catch{naverMemory.set(k,null);return false;}}
   const memory=new Map(), visited=new Map();
   let sdkKey='53a679a65e18c5ff5bc17bedb3011583',sdkPromise=null,active=null,generation=0;
   const identityIndex = packs => {
@@ -199,10 +213,10 @@ function mountKakao(container, options={}) {
     const target={lat:Number(item.lat),lng:Number(item.lng)};
     if(item.lat==null||item.lng==null||String(item.lat).trim()===''||String(item.lng).trim()===''||!targetOK(target))return;
     let key=null;try{key=identityIndex(AppState.loadedDataPacks).key(item);}catch{}
-    const section=document.createElement('section');section.dataset.streetviewVersion='v042-live';section.style.cssText='padding:9px;border:1px solid #475569;border-radius:10px;background:#0f172a;color:#e2e8f0';body.prepend(section);
+    const section=document.createElement('section');section.dataset.streetviewVersion='v043-live';section.style.cssText='padding:9px;border:1px solid #475569;border-radius:10px;background:#0f172a;color:#e2e8f0';body.prepend(section);
     const a={section,controller:null,adapter:null,observer:null,seq:0,busy:false,available:false};active=a;
-    const head=create('div','거리뷰 · v0.4.2',section);head.style.cssText='font-weight:700;color:#67e8f9;font-size:13px';
-    const note=create('p','거리뷰 버튼을 누르면 선택한 위치가 해당 지도 서비스에 전송됩니다. 외부 조회가 승인된 시설만 사용하세요. 카카오: 내장 영상 / 네이버·구글: 공식 지도.',section);note.style.cssText='margin:4px 0;color:#cbd5e1;font-size:11px';
+    const head=create('div','거리뷰 · v0.4.3',section);head.style.cssText='font-weight:700;color:#67e8f9;font-size:13px';
+    const note=create('p','거리뷰 버튼을 누르면 선택한 위치가 해당 지도 서비스에 전송됩니다. 외부 조회가 승인된 시설만 사용하세요. 카카오: 내장 영상 / 네이버: 저장한 거리뷰 또는 지도 / 구글: 공식 스트리트뷰.',section);note.style.cssText='margin:4px 0;color:#cbd5e1;font-size:11px';
     const row=create('div','',section);row.style.cssText='display:flex;flex-wrap:wrap;gap:2px';
     const panel=create('div','',section);panel.hidden=true;
     const status=create('p','카카오 로드뷰를 선택하세요.',panel);status.setAttribute('role','status');status.style.cssText='font-size:11px;overflow-wrap:anywhere;color:#cbd5e1';
@@ -233,7 +247,22 @@ function mountKakao(container, options={}) {
     }
     function select(useSaved){panel.hidden=false;if(!ready()&&!sdkKey){keyRow.hidden=false;status.textContent='카카오 JavaScript 키를 한 번 입력하세요. 키는 이 페이지에서만 사용됩니다.';input.focus();update();return;}void open(useSaved);}
     const kakaoButton=button('카카오 로드뷰',()=>select(true),row);
-    button('네이버 지도 ↗',()=>{root.open('https://map.naver.com/p/search/'+encodeURIComponent(target.lat+','+target.lng),'_blank','noopener,noreferrer');},row);
+    const naverMapURL='https://map.naver.com/p/search/'+encodeURIComponent(target.lat+','+target.lng);
+    const naverOpen=button('네이버 거리뷰 ↗',()=>{root.open(getNaverShare(key)||naverMapURL,'_blank','noopener,noreferrer');},row);
+    const naverEdit=button('네이버 시점 저장',()=>{naverForm.hidden=!naverForm.hidden;if(!naverForm.hidden){naverInput.value=getNaverShare(key)||'';naverInput.focus();}},row);
+    naverEdit.disabled=!key;
+    const naverForm=create('div','',section);naverForm.hidden=true;
+    naverForm.style.cssText='margin:5px 0;padding:6px;border:1px solid #475569;border-radius:6px';
+    const naverHelp=create('p','처음에는 네이버 지도를 열고 거리뷰에서 원하는 위치·날짜·방향을 맞춘 뒤 공유 → URL 복사. 아래에 붙여넣으면 이 시설의 거리뷰 바로가기가 됩니다.',naverForm);
+    naverHelp.style.cssText='font-size:11px;color:#cbd5e1';
+    const naverInput=create('input','',naverForm);naverInput.type='url';naverInput.placeholder='네이버 거리뷰 공유 URL';naverInput.autocomplete='off';naverInput.spellcheck=false;naverInput.setAttribute('aria-label','네이버 거리뷰 공유 URL');naverInput.style.cssText='width:100%;max-width:100%;padding:7px;color:#fff;background:#020617;border:1px solid #64748b;border-radius:5px';
+    const naverState=create('p','',naverForm);naverState.setAttribute('role','status');naverState.style.cssText='font-size:11px;overflow-wrap:anywhere';
+    function refreshNaver(){naverOpen.textContent=getNaverShare(key)?'네이버 저장 거리뷰 ↗':'네이버 지도 ↗';naverEdit.textContent=getNaverShare(key)?'네이버 시점 변경':'네이버 시점 저장';naverEdit.disabled=!key;naverRemove.disabled=!getNaverShare(key);naverOpen.title=getNaverShare(key)?'저장한 네이버 공유 링크 열기':'처음에는 지도에서 거리뷰 위치를 선택하세요';}
+    button('공유 링크 저장',()=>{if(!key||!naverShareURL(naverInput.value)){naverState.textContent='네이버 거리뷰 공유 주소(https://map.naver.com/p… 또는 https://naver.me/…)를 확인하세요.';return;}const durable=saveNaverShare(key,naverInput.value);naverInput.value='';naverState.textContent=durable?'저장 완료 · 이 브라우저에서 복원됩니다.':'임시 저장 완료 · 브라우저 저장소 사용 불가';refreshNaver();},naverForm);
+    button('새 위치 지도 ↗',()=>root.open(naverMapURL,'_blank','noopener,noreferrer'),naverForm);
+    const naverRemove=button('저장 링크 해제',()=>{const durable=clearNaverShare(key);naverInput.value='';naverState.textContent=durable?'저장 링크 해제 완료':'이 페이지에서만 해제됨 · 브라우저 저장소 확인 필요';refreshNaver();},naverForm);
+    button('닫기',()=>{naverForm.hidden=true;naverInput.value='';},naverForm);
+    refreshNaver();
     button('구글 스트리트뷰 ↗',()=>{const u=new URL('https://www.google.com/maps/@');u.search=new URLSearchParams({api:'1',map_action:'pano',viewpoint:target.lat+','+target.lng});root.open(u.href,'_blank','noopener,noreferrer');},row);
     const save=button('현재 시야 저장',()=>{if(!key||!a.available)return;const cur=a.adapter?.getView();if(!cur){status.textContent='시야를 다시 확인하세요.';return;}const persisted=saveAngle(key,cur.view);visited.set(key,cur.panoId);status.textContent=persisted?'사용자 각도 저장 완료 (이 브라우저)':'임시 각도 저장 완료 (브라우저 저장 실패)';update();},actions);
     const restore=button('저장 시야 복원',()=>select(true),actions);
@@ -250,7 +279,7 @@ function mountKakao(container, options={}) {
     root.showDetailDrawer=function(type,item){close();const result=show.apply(this,arguments);try{attach(type,item);}catch{}return result;};
     root.closeDetailDrawer=function(){close();return hide.apply(this,arguments);};
     root.addEventListener('highway:datachange',close);root.addEventListener('pagehide',close);
-    root.HighwayStreetviewLive=Object.freeze({version:'v042-live',close});
+    root.HighwayStreetviewLive=Object.freeze({version:'v043-live',close});
   }
   if(document.readyState==='loading')document.addEventListener('DOMContentLoaded',install,{once:true});else install();
 })(globalThis);
