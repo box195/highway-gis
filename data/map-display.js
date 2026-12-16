@@ -159,7 +159,7 @@ function mountKakao(container, options={}) {
   // Keep only a user-selected viewing angle; resolve a new pano through the official SDK on every open.
   const PREF='highway.streetview.kakao.angle.v1:';
   const memory=new Map(), visited=new Map();
-  let sdkKey='',sdkPromise=null,active=null,generation=0;
+  let sdkKey='53a679a65e18c5ff5bc17bedb3011583',sdkPromise=null,active=null,generation=0;
   const identityIndex = packs => {
     const counts=new Map(),objects=new WeakMap();
     for(const p of Object.values(packs||{}))for(const m of p.manholes||[]){
@@ -199,9 +199,9 @@ function mountKakao(container, options={}) {
     const target={lat:Number(item.lat),lng:Number(item.lng)};
     if(item.lat==null||item.lng==null||String(item.lat).trim()===''||String(item.lng).trim()===''||!targetOK(target))return;
     let key=null;try{key=identityIndex(AppState.loadedDataPacks).key(item);}catch{}
-    const section=document.createElement('section');section.dataset.streetviewVersion='v04-live';section.style.cssText='padding:9px;border:1px solid #475569;border-radius:10px;background:#0f172a;color:#e2e8f0';body.prepend(section);
+    const section=document.createElement('section');section.dataset.streetviewVersion='v041-live';section.style.cssText='padding:9px;border:1px solid #475569;border-radius:10px;background:#0f172a;color:#e2e8f0';body.prepend(section);
     const a={section,controller:null,adapter:null,observer:null,seq:0,busy:false,available:false};active=a;
-    const head=create('div','거리뷰 · v0.4',section);head.style.cssText='font-weight:700;color:#67e8f9;font-size:13px';
+    const head=create('div','거리뷰 · v0.4.1',section);head.style.cssText='font-weight:700;color:#67e8f9;font-size:13px';
     const note=create('p','조회 시 선택한 위치만 외부 지도에 전송됩니다. 카카오는 실제 SDK, 네이버·구글은 공식 지도 링크입니다.',section);note.style.cssText='margin:4px 0;color:#cbd5e1;font-size:11px';
     const row=create('div','',section);row.style.cssText='display:flex;flex-wrap:wrap;gap:2px';
     const panel=create('div','',section);panel.hidden=true;
@@ -250,7 +250,7 @@ function mountKakao(container, options={}) {
     root.showDetailDrawer=function(type,item){close();const result=show.apply(this,arguments);try{attach(type,item);}catch{}return result;};
     root.closeDetailDrawer=function(){close();return hide.apply(this,arguments);};
     root.addEventListener('highway:datachange',close);root.addEventListener('pagehide',close);
-    root.HighwayStreetviewLive=Object.freeze({version:'v04-live',close});
+    root.HighwayStreetviewLive=Object.freeze({version:'v041-live',close});
   }
   if(document.readyState==='loading')document.addEventListener('DOMContentLoaded',install,{once:true});else install();
 })(globalThis);
