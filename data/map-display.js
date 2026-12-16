@@ -192,17 +192,17 @@ function mountKakao(container, options={}) {
   function close(){generation++;const a=active;active=null;if(!a)return;try{a.controller?.abort();}catch{}try{a.adapter?.dispose();}catch{}try{a.observer?.disconnect();}catch{}try{a.section.remove();}catch{}}
   function create(tag,label,parent){const n=document.createElement(tag);n.textContent=label||'';parent.append(n);return n;}
   function button(label,fn,parent){const n=create('button',label,parent);n.type='button';n.style.cssText='border:1px solid #64748b;border-radius:6px;padding:7px 9px;margin:2px;color:inherit;background:#334155;cursor:pointer;font-size:12px';n.addEventListener('click',fn);return n;}
-  function allowed(provider){return root.confirm(provider+'에 선택한 시설의 위치 좌표를 전송합니다. 외부 전송이 승인된 시설만 조회하세요. 계속할까요?');}
+  // Provider buttons are explicit requests; never query automatically when opening a facility.
   function attach(type,item){
     if(type!=='manhole'||!item)return;
     const body=document.getElementById('drawer-body');if(!body)return;
     const target={lat:Number(item.lat),lng:Number(item.lng)};
     if(item.lat==null||item.lng==null||String(item.lat).trim()===''||String(item.lng).trim()===''||!targetOK(target))return;
     let key=null;try{key=identityIndex(AppState.loadedDataPacks).key(item);}catch{}
-    const section=document.createElement('section');section.dataset.streetviewVersion='v041-live';section.style.cssText='padding:9px;border:1px solid #475569;border-radius:10px;background:#0f172a;color:#e2e8f0';body.prepend(section);
+    const section=document.createElement('section');section.dataset.streetviewVersion='v042-live';section.style.cssText='padding:9px;border:1px solid #475569;border-radius:10px;background:#0f172a;color:#e2e8f0';body.prepend(section);
     const a={section,controller:null,adapter:null,observer:null,seq:0,busy:false,available:false};active=a;
-    const head=create('div','거리뷰 · v0.4.1',section);head.style.cssText='font-weight:700;color:#67e8f9;font-size:13px';
-    const note=create('p','조회 시 선택한 위치만 외부 지도에 전송됩니다. 카카오는 실제 SDK, 네이버·구글은 공식 지도 링크입니다.',section);note.style.cssText='margin:4px 0;color:#cbd5e1;font-size:11px';
+    const head=create('div','거리뷰 · v0.4.2',section);head.style.cssText='font-weight:700;color:#67e8f9;font-size:13px';
+    const note=create('p','거리뷰 버튼을 누르면 선택한 위치가 해당 지도 서비스에 전송됩니다. 외부 조회가 승인된 시설만 사용하세요. 카카오: 내장 영상 / 네이버·구글: 공식 지도.',section);note.style.cssText='margin:4px 0;color:#cbd5e1;font-size:11px';
     const row=create('div','',section);row.style.cssText='display:flex;flex-wrap:wrap;gap:2px';
     const panel=create('div','',section);panel.hidden=true;
     const status=create('p','카카오 로드뷰를 선택하세요.',panel);status.setAttribute('role','status');status.style.cssText='font-size:11px;overflow-wrap:anywhere;color:#cbd5e1';
@@ -213,7 +213,7 @@ function mountKakao(container, options={}) {
     const input=create('input','',keyRow);input.type='password';input.autocomplete='off';input.spellcheck=false;input.placeholder='카카오 JavaScript 키 (32자리)';input.setAttribute('aria-label','카카오 JavaScript 키');input.style.cssText='max-width:100%;width:100%;padding:8px;background:#020617;border:1px solid #64748b;border-radius:5px;color:#fff';
     const submit=button('키 입력 후 로드뷰 조회',()=>{
       const k=input.value.trim();if(!/^[a-f0-9]{32}$/i.test(k)){status.textContent='JavaScript 키 32자리를 확인하세요.';return;}
-      if(!allowed('카카오'))return;sdkKey=k;input.value='';keyRow.hidden=true;void open(true);
+      sdkKey=k;input.value='';keyRow.hidden=true;void open(true);
     },keyRow);
     const stopViewer=()=>{a.seq++;a.controller?.abort();try{a.adapter?.dispose();}catch{}a.adapter=null;a.available=false;a.busy=false;viewer.replaceChildren();viewer.hidden=true;};
     const alive=(seq)=>active===a&&a.seq===seq&&section.isConnected;
@@ -231,16 +231,16 @@ function mountKakao(container, options={}) {
       }catch(e){if(alive(seq)){viewer.hidden=true;status.textContent=String(e?.message||'SDK 또는 조회 실패').replace(/[a-f0-9]{32}/ig,'[키 숨김]');if(!ready()){sdkKey='';keyRow.hidden=false;}}}
       finally{if(alive(seq)){a.busy=false;update();}}
     }
-    function select(useSaved){panel.hidden=false;if(!ready()&&!sdkKey){keyRow.hidden=false;status.textContent='카카오 JavaScript 키를 한 번 입력하세요. 키는 이 페이지에서만 사용됩니다.';input.focus();update();return;}if(allowed('카카오'))void open(useSaved);}
+    function select(useSaved){panel.hidden=false;if(!ready()&&!sdkKey){keyRow.hidden=false;status.textContent='카카오 JavaScript 키를 한 번 입력하세요. 키는 이 페이지에서만 사용됩니다.';input.focus();update();return;}void open(useSaved);}
     const kakaoButton=button('카카오 로드뷰',()=>select(true),row);
-    button('네이버 지도 ↗',()=>{if(allowed('네이버'))root.open('https://map.naver.com/p/search/'+encodeURIComponent(target.lat+','+target.lng),'_blank','noopener,noreferrer');},row);
-    button('구글 스트리트뷰 ↗',()=>{if(allowed('구글')){const u=new URL('https://www.google.com/maps/@');u.search=new URLSearchParams({api:'1',map_action:'pano',viewpoint:target.lat+','+target.lng});root.open(u.href,'_blank','noopener,noreferrer');}},row);
+    button('네이버 지도 ↗',()=>{root.open('https://map.naver.com/p/search/'+encodeURIComponent(target.lat+','+target.lng),'_blank','noopener,noreferrer');},row);
+    button('구글 스트리트뷰 ↗',()=>{const u=new URL('https://www.google.com/maps/@');u.search=new URLSearchParams({api:'1',map_action:'pano',viewpoint:target.lat+','+target.lng});root.open(u.href,'_blank','noopener,noreferrer');},row);
     const save=button('현재 시야 저장',()=>{if(!key||!a.available)return;const cur=a.adapter?.getView();if(!cur){status.textContent='시야를 다시 확인하세요.';return;}const persisted=saveAngle(key,cur.view);visited.set(key,cur.panoId);status.textContent=persisted?'사용자 각도 저장 완료 (이 브라우저)':'임시 각도 저장 완료 (브라우저 저장 실패)';update();},actions);
     const restore=button('저장 시야 복원',()=>select(true),actions);
     const latest=button('최신 영상 조회',()=>select(false),actions);
     const reset=button('저장 각도 초기화',()=>{if(key&&root.confirm('이 시설의 저장 각도만 삭제할까요?')){eraseAngle(key);status.textContent='저장 각도 초기화 완료';update();}},actions);
     const hide=button('닫기',()=>{stopViewer();panel.hidden=true;keyRow.hidden=true;input.value='';update();},actions);
-    button('카카오 공식 로드뷰 ↗',()=>{if(allowed('카카오'))root.open('https://map.kakao.com/link/roadview/'+target.lat+','+target.lng,'_blank','noopener,noreferrer');},actions);
+    button('카카오 공식 로드뷰 ↗',()=>{root.open('https://map.kakao.com/link/roadview/'+target.lat+','+target.lng,'_blank','noopener,noreferrer');},actions);
     if(typeof ResizeObserver==='function'){a.observer=new ResizeObserver(()=>{try{a.adapter?.resize();}catch{}});a.observer.observe(viewer);}
     update();
   }
@@ -250,7 +250,7 @@ function mountKakao(container, options={}) {
     root.showDetailDrawer=function(type,item){close();const result=show.apply(this,arguments);try{attach(type,item);}catch{}return result;};
     root.closeDetailDrawer=function(){close();return hide.apply(this,arguments);};
     root.addEventListener('highway:datachange',close);root.addEventListener('pagehide',close);
-    root.HighwayStreetviewLive=Object.freeze({version:'v041-live',close});
+    root.HighwayStreetviewLive=Object.freeze({version:'v042-live',close});
   }
   if(document.readyState==='loading')document.addEventListener('DOMContentLoaded',install,{once:true});else install();
 })(globalThis);
