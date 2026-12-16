@@ -64,3 +64,193 @@
  }
  root.HighwayMapDisplay={withJunctions,officeKey,overlaps,placeIcons,MAX_ICON_SHIFT,create};
 })(globalThis);
+
+// GIS-STREETVIEW-LIVE-V04: standalone drawer integration; no auto SDK or coordinate requests.
+(function(root){
+  'use strict';
+// Host owns SDK loading and persistence. No requests until open().
+const result = (status, reason) => ({status, captureDate:null, ...(reason ? {reason} : {})});
+const idOK = n => Number.isSafeInteger(n) && n > 0;
+const targetOK = t => t && Number.isFinite(t.lat) && Math.abs(t.lat)<=90 && Number.isFinite(t.lng) && Math.abs(t.lng)<=180;
+const viewOK = v => v && Number.isFinite(v.pan) && v.pan>=0 && v.pan<=360 && Number.isFinite(v.tilt) && Math.abs(v.tilt)<=90 && Number.isInteger(v.zoom) && Math.abs(v.zoom)<=3;
+const savedOK = s => s?.provider==='kakao' && idOK(s.panoId) && viewOK(s.view);
+function mountKakao(container, options={}) {
+  if (!container?.ownerDocument || !container.appendChild) throw new TypeError('container required');
+  const radius = options.radius ?? 50, timeout = options.timeoutMs ?? 12000;
+  if (!Number.isFinite(radius)||radius<=0||!Number.isFinite(timeout)||timeout<=0) throw new RangeError('invalid options');
+  let active=null, disposed=false, current=null, status='unconfigured', target=null;
+  const notify = r => { status=r.status; try { options.onStatus?.(r); } catch {} return r; };
+  function clear() {
+    if (!current) return;
+    const {maps,rv,node,listeners}=current; current=null;
+    for (const [event,fn] of listeners) { try { maps.event.removeListener(rv,event,fn); } catch {} }
+    node.remove();
+  }
+  function cancel(reason) { if(active) active.finish(result('stale',reason)); }
+  function open({target:t,savedView,signal}={}) {
+    cancel('superseded'); clear(); target=null;
+    if(disposed || signal?.aborted) return Promise.resolve(notify(result('stale',disposed?'disposed':'aborted')));
+    if(!targetOK(t)) return Promise.resolve(notify(result('error','invalid-target')));
+    target={lat:t.lat,lng:t.lng};
+    const maps=options.maps ?? globalThis.kakao?.maps;
+    if(!maps?.Roadview || !maps?.RoadviewClient || !maps?.LatLng || !maps?.event) return Promise.resolve(notify(result('unconfigured','sdk-not-ready')));
+    return new Promise(resolve=>{
+      let timer, done=false, phase='lookup';
+      const abort=()=>finish(result('stale','aborted'));
+      function finish(r) {
+        if(done) return; done=true; clearTimeout(timer); signal?.removeEventListener('abort',abort);
+        if(active===job) { active=null; if(r.status!=='available') clear(); notify(r); }
+        resolve(r);
+      }
+      const job={finish}; active=job;
+      signal?.addEventListener('abort',abort,{once:true});
+      const saved=savedOK(savedView)?{panoId:savedView.panoId,view:{...savedView.view}}:null;
+      timer=setTimeout(()=>finish(result(phase==='saved'?'stale':'error',phase==='saved'?'saved-pano-unverified':'timeout')),timeout);
+      notify(result('loading'));
+      if(done) return;
+      try {
+        const pos=new maps.LatLng(t.lat,t.lng);
+        const client=new maps.RoadviewClient();
+        client.getNearestPanoId(pos,radius,nearest=>{
+          if(done || phase!=='lookup') return;
+          if(nearest===null && !saved) return finish(result('unavailable','no-pano'));
+          if(nearest!==null && !idOK(nearest)) return finish(result('error','invalid-pano-response'));
+          const wanted=saved?.panoId ?? nearest;
+          phase=saved?'saved':'nearest';
+          try {
+            const node=container.ownerDocument.createElement('div');
+            node.style.width='100%'; node.style.height='100%'; container.appendChild(node);
+            current={maps,node,rv:null,listeners:[]};
+            const rv=new maps.Roadview(node); current.rv=rv;
+            let initialized=false;
+            const ready=()=>{
+              if(done || !initialized) return;
+              try {
+                if(rv.getPanoId()!==wanted) return;
+                if(saved) rv.setViewpoint(saved.view);
+                if(!viewOK(rv.getViewpoint())) return finish(result('error','invalid-viewpoint'));
+                finish(result('available'));
+              } catch { finish(result('error','viewpoint-failed')); }
+            };
+            for(const [event,fn] of [['init',()=>{initialized=true;ready();}],['panoid_changed',ready]]) {
+              current.listeners.push([event,fn]); maps.event.addListener(rv,event,fn);
+            }
+            rv.setPanoId(wanted,pos);
+          } catch { finish(result('error','roadview-init-failed')); }
+        });
+      } catch { finish(result('error','lookup-failed')); }
+    });
+  }
+  function getView(){
+    if(status!=='available'||!current) return null;
+    try { const panoId=current.rv.getPanoId(), v=current.rv.getViewpoint();
+      return idOK(panoId)&&viewOK(v)?{provider:'kakao',panoId,captureDate:null,view:{pan:v.pan,tilt:v.tilt,zoom:v.zoom}}:null;
+    } catch { return null; }
+  }
+  return {open,getView,
+    setAngles(v){if(status!=='available'||!current||!viewOK(v))return false;try{const {rv,maps}=current;rv.setViewpoint(typeof maps.Viewpoint==='function'?new maps.Viewpoint(v.pan,v.tilt,v.zoom):{pan:v.pan,tilt:v.tilt,zoom:v.zoom});return viewOK(rv.getViewpoint());}catch{return false;}},
+    setView(savedView){ if(!savedOK(savedView)||!target||disposed) return Promise.resolve(result('error','invalid-saved-view')); return open({target,savedView}); },
+    getHistoryOptions(){return {supported:false,reason:'public-sdk-no-history-api'};},
+    getExternalLink({target:t}={}){return targetOK(t)?`https://map.kakao.com/link/roadview/${t.lat},${t.lng}`:null;},
+    resize(){if(current?.rv) current.rv.relayout();},
+    dispose(){if(disposed)return; disposed=true; cancel('disposed'); clear(); target=null; status='stale';}
+  };
+}
+  // Keep only a user-selected viewing angle; resolve a new pano through the official SDK on every open.
+  const PREF='highway.streetview.kakao.angle.v1:';
+  const memory=new Map(), visited=new Map();
+  let sdkKey='',sdkPromise=null,active=null,generation=0;
+  const identityIndex = packs => {
+    const counts=new Map(),objects=new WeakMap();
+    for(const p of Object.values(packs||{}))for(const m of p.manholes||[]){
+      const branch=m.branch_code||p.branch_code,id=m.id??m.name;
+      if(!branch||id==null||String(id).trim()==='')continue;
+      const k=JSON.stringify([String(branch),m.id==null?'name':'id',String(id)]);
+      counts.set(k,(counts.get(k)||0)+1);objects.set(m,k);
+    }
+    return {key(m){const k=objects.get(m);return counts.get(k)===1?k:null;}};
+  };
+  function readAngle(k){if(!k)return null;try{const v=JSON.parse(localStorage.getItem(PREF+k)||'null');if(viewOK(v))return {pan:v.pan,tilt:v.tilt,zoom:v.zoom};}catch{}return memory.get(k)||null;}
+  function saveAngle(k,v){if(!k||!viewOK(v))throw Error('invalid-angle');const a={pan:v.pan,tilt:v.tilt,zoom:v.zoom};memory.set(k,a);try{localStorage.setItem(PREF+k,JSON.stringify(a));return true;}catch{return false;}}
+  function eraseAngle(k){if(!k)return;memory.delete(k);visited.delete(k);try{localStorage.removeItem(PREF+k);}catch{}}
+  const ready=()=>!!(root.kakao?.maps?.Roadview&&root.kakao?.maps?.RoadviewClient&&root.kakao?.maps?.LatLng&&root.kakao?.maps?.event);
+  function sdk(key){
+    if(ready())return Promise.resolve(root.kakao.maps);
+    if(sdkPromise)return sdkPromise;
+    const p=new Promise((resolve,reject)=>{
+      let done=false,timer;const script=document.createElement('script');
+      function finish(reason){if(done)return;done=true;clearTimeout(timer);script.onload=script.onerror=null;
+        if(reason){script.remove();reject(Error(reason));}else resolve(root.kakao.maps);
+      }
+      script.async=true;script.src='https://dapi.kakao.com/v2/maps/sdk.js?appkey='+encodeURIComponent(key)+'&autoload=false';
+      script.onerror=()=>finish('SDK 스크립트 차단/인증 실패 · JavaScript 키, 등록 도메인, 네트워크 확인');
+      script.onload=()=>{try{if(ready())finish();else if(typeof root.kakao?.maps?.load==='function')root.kakao.maps.load(()=>finish(ready()?null:'SDK 초기화 실패'));else finish('카카오 SDK 초기화 함수 없음');}catch{finish('SDK 초기화 예외');}};
+      timer=setTimeout(()=>finish('SDK 로드 시간 초과 · 키/도메인 또는 네트워크 확인'),15000);document.head.append(script);
+    });
+    sdkPromise=p;p.catch(()=>{if(sdkPromise===p)sdkPromise=null;});return p;
+  }
+  function close(){generation++;const a=active;active=null;if(!a)return;try{a.controller?.abort();}catch{}try{a.adapter?.dispose();}catch{}try{a.observer?.disconnect();}catch{}try{a.section.remove();}catch{}}
+  function create(tag,label,parent){const n=document.createElement(tag);n.textContent=label||'';parent.append(n);return n;}
+  function button(label,fn,parent){const n=create('button',label,parent);n.type='button';n.style.cssText='border:1px solid #64748b;border-radius:6px;padding:7px 9px;margin:2px;color:inherit;background:#334155;cursor:pointer;font-size:12px';n.addEventListener('click',fn);return n;}
+  function allowed(provider){return root.confirm(provider+'에 선택한 시설의 위치 좌표를 전송합니다. 외부 전송이 승인된 시설만 조회하세요. 계속할까요?');}
+  function attach(type,item){
+    if(type!=='manhole'||!item)return;
+    const body=document.getElementById('drawer-body');if(!body)return;
+    const target={lat:Number(item.lat),lng:Number(item.lng)};
+    if(item.lat==null||item.lng==null||String(item.lat).trim()===''||String(item.lng).trim()===''||!targetOK(target))return;
+    let key=null;try{key=identityIndex(AppState.loadedDataPacks).key(item);}catch{}
+    const section=document.createElement('section');section.dataset.streetviewVersion='v04-live';section.style.cssText='padding:9px;border:1px solid #475569;border-radius:10px;background:#0f172a;color:#e2e8f0';body.prepend(section);
+    const a={section,controller:null,adapter:null,observer:null,seq:0,busy:false,available:false};active=a;
+    const head=create('div','거리뷰 · v0.4',section);head.style.cssText='font-weight:700;color:#67e8f9;font-size:13px';
+    const note=create('p','조회 시 선택한 위치만 외부 지도에 전송됩니다. 카카오는 실제 SDK, 네이버·구글은 공식 지도 링크입니다.',section);note.style.cssText='margin:4px 0;color:#cbd5e1;font-size:11px';
+    const row=create('div','',section);row.style.cssText='display:flex;flex-wrap:wrap;gap:2px';
+    const panel=create('div','',section);panel.hidden=true;
+    const status=create('p','카카오 로드뷰를 선택하세요.',panel);status.setAttribute('role','status');status.style.cssText='font-size:11px;overflow-wrap:anywhere;color:#cbd5e1';
+    const viewer=create('div','',panel);viewer.style.cssText='height:clamp(260px,42vh,460px);width:100%;min-width:0;position:relative;overflow:hidden;background:#020617;border-radius:6px';viewer.hidden=true;
+    const actions=create('div','',panel);actions.style.cssText='display:flex;flex-wrap:wrap;gap:2px';
+    const info=create('p','',panel);info.style.cssText='font-size:11px;color:#cbd5e1;overflow-wrap:anywhere';
+    const keyRow=create('div','',panel);keyRow.style.cssText='margin:4px 0';keyRow.hidden=true;
+    const input=create('input','',keyRow);input.type='password';input.autocomplete='off';input.spellcheck=false;input.placeholder='카카오 JavaScript 키 (32자리)';input.setAttribute('aria-label','카카오 JavaScript 키');input.style.cssText='max-width:100%;width:100%;padding:8px;background:#020617;border:1px solid #64748b;border-radius:5px;color:#fff';
+    const submit=button('키 입력 후 로드뷰 조회',()=>{
+      const k=input.value.trim();if(!/^[a-f0-9]{32}$/i.test(k)){status.textContent='JavaScript 키 32자리를 확인하세요.';return;}
+      if(!allowed('카카오'))return;sdkKey=k;input.value='';keyRow.hidden=true;void open(true);
+    },keyRow);
+    const stopViewer=()=>{a.seq++;a.controller?.abort();try{a.adapter?.dispose();}catch{}a.adapter=null;a.available=false;a.busy=false;viewer.replaceChildren();viewer.hidden=true;};
+    const alive=(seq)=>active===a&&a.seq===seq&&section.isConnected;
+    function update(){const v=readAngle(key);save.disabled=!a.available||!key||a.busy;restore.disabled=!v||a.busy;reset.disabled=!v||a.busy;latest.disabled=a.busy;hide.disabled=panel.hidden;info.textContent=!key?'시설 ID 중복/미확인: 저장 비활성':v?'저장 각도: '+v.pan.toFixed(1)+'° / 기울기 '+v.tilt.toFixed(1)+'° / 확대 '+v.zoom:'저장 각도 없음';}
+    async function open(useSaved){
+      if(active!==a)return;stopViewer();const seq=a.seq;a.busy=true;panel.hidden=false;viewer.hidden=false;status.textContent='카카오 SDK 불러오는 중…';update();
+      try{
+        const maps=await sdk(sdkKey);if(!alive(seq))return;
+        a.controller=new AbortController();a.adapter=mountKakao(viewer,{maps,timeoutMs:15000,radius:50});
+        status.textContent='로드뷰 조회 중…';const r=await a.adapter.open({target,signal:a.controller.signal});if(!alive(seq))return;
+        a.available=r.status==='available';if(!a.available){viewer.hidden=true;status.textContent=r.status==='unavailable'?'주변 50m 이내 로드뷰 없음':'로드뷰 조회 실패 · '+(r.reason||r.status);return;}
+        a.adapter.resize();const old=readAngle(key),cur=a.adapter.getView();let message='카카오 로드뷰 · 드래그/확대 조절 가능';
+        if(useSaved&&old&&cur){const prev=key&&visited.get(key);const applied=a.adapter.setAngles(old);message=applied?(prev&&prev!==cur.panoId?'촬영 지점 변경 · 새 영상에 저장 각도 적용, 방향 확인 필요':'현재 조회 영상에 저장 각도 적용 · 촬영 지점 변경 가능'):'저장 각도 적용 실패';}
+        if(key&&cur)visited.set(key,cur.panoId);status.textContent=message;
+      }catch(e){if(alive(seq)){viewer.hidden=true;status.textContent=String(e?.message||'SDK 또는 조회 실패').replace(/[a-f0-9]{32}/ig,'[키 숨김]');if(!ready()){sdkKey='';keyRow.hidden=false;}}}
+      finally{if(alive(seq)){a.busy=false;update();}}
+    }
+    function select(useSaved){panel.hidden=false;if(!ready()&&!sdkKey){keyRow.hidden=false;status.textContent='카카오 JavaScript 키를 한 번 입력하세요. 키는 이 페이지에서만 사용됩니다.';input.focus();update();return;}if(allowed('카카오'))void open(useSaved);}
+    const kakaoButton=button('카카오 로드뷰',()=>select(true),row);
+    button('네이버 지도 ↗',()=>{if(allowed('네이버'))root.open('https://map.naver.com/p/search/'+encodeURIComponent(target.lat+','+target.lng),'_blank','noopener,noreferrer');},row);
+    button('구글 스트리트뷰 ↗',()=>{if(allowed('구글')){const u=new URL('https://www.google.com/maps/@');u.search=new URLSearchParams({api:'1',map_action:'pano',viewpoint:target.lat+','+target.lng});root.open(u.href,'_blank','noopener,noreferrer');}},row);
+    const save=button('현재 시야 저장',()=>{if(!key||!a.available)return;const cur=a.adapter?.getView();if(!cur){status.textContent='시야를 다시 확인하세요.';return;}const persisted=saveAngle(key,cur.view);visited.set(key,cur.panoId);status.textContent=persisted?'사용자 각도 저장 완료 (이 브라우저)':'임시 각도 저장 완료 (브라우저 저장 실패)';update();},actions);
+    const restore=button('저장 시야 복원',()=>select(true),actions);
+    const latest=button('최신 영상 조회',()=>select(false),actions);
+    const reset=button('저장 각도 초기화',()=>{if(key&&root.confirm('이 시설의 저장 각도만 삭제할까요?')){eraseAngle(key);status.textContent='저장 각도 초기화 완료';update();}},actions);
+    const hide=button('닫기',()=>{stopViewer();panel.hidden=true;keyRow.hidden=true;input.value='';update();},actions);
+    button('카카오 공식 로드뷰 ↗',()=>{if(allowed('카카오'))root.open('https://map.kakao.com/link/roadview/'+target.lat+','+target.lng,'_blank','noopener,noreferrer');},actions);
+    if(typeof ResizeObserver==='function'){a.observer=new ResizeObserver(()=>{try{a.adapter?.resize();}catch{}});a.observer.observe(viewer);}
+    update();
+  }
+  function install(){
+    const show=root.showDetailDrawer,hide=root.closeDetailDrawer;
+    if(typeof show!=='function'||typeof hide!=='function'||root.HighwayStreetviewLive)return;
+    root.showDetailDrawer=function(type,item){close();const result=show.apply(this,arguments);try{attach(type,item);}catch{}return result;};
+    root.closeDetailDrawer=function(){close();return hide.apply(this,arguments);};
+    root.addEventListener('highway:datachange',close);root.addEventListener('pagehide',close);
+    root.HighwayStreetviewLive=Object.freeze({version:'v04-live',close});
+  }
+  if(document.readyState==='loading')document.addEventListener('DOMContentLoaded',install,{once:true});else install();
+})(globalThis);
