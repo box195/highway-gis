@@ -434,3 +434,151 @@ function mountKakao(container, options={}) {
   }
   if(document.readyState==='loading')document.addEventListener('DOMContentLoaded',install,{once:true});else install();
 })(globalThis);
+
+// FIELD-RECORDS-DRIVE-V01: private storage connection and reversible round-trip test.
+// Loads GIS OAuth only when the user opens this panel; no token persistence.
+(function(root){
+  'use strict';
+  const CLIENT='580980978883-famlfm07johm3pui3tfe3u88ohfjpe0p.apps.googleusercontent.com';
+  const SCOPE='https://www.googleapis.com/auth/drive.file';
+  const API='https://www.googleapis.com/drive/v3/';
+  const UPLOAD='https://www.googleapis.com/upload/drive/v3/files';
+  const FOLDER='GIS_현장기록', TAG='highway-gis-field-records-v1';
+  const PROP={gisApp:TAG};
+  let token='',expires=0,folderId='',client=null,loading=null,active=false;
+  let status=()=>{},update=()=>{};
+  function connected(){return !!token && Date.now()<expires-15000;}
+  function disconnect(){token='';expires=0;folderId='';update();}
+  async function call(url,options={}){
+    if(!connected()){disconnect();throw new Error('Google Drive를 다시 연결하세요.');}
+    const response=await fetch(url,{...options,headers:{...options.headers,Authorization:'Bearer '+token},cache:'no-store',credentials:'omit'});
+    if(response.status===401){disconnect();throw new Error('인증이 만료됐습니다. 다시 연결하세요.');}
+    if(!response.ok){
+      const error=await response.json().catch(()=>({}));
+      throw new Error('Drive '+response.status+' · '+(error.error?.message||response.statusText));
+    }
+    return response;
+  }
+  function json(url,options={}){return call(url,options).then(r=>r.json());}
+  const body=object=>({method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(object)});
+  const query=params=>new URLSearchParams(params).toString();
+  const quote=s=>String(s).replace(/\\/g,'\\\\').replace(/'/g,"\\'");
+  async function list(q,fields='id,name,appProperties'){
+    let pageToken='',files=[];
+    do{
+      const page=await json(API+'files?'+query({q:'trashed = false and ('+q+')',spaces:'drive',pageSize:'100',fields:'nextPageToken,files('+fields+')',...(pageToken?{pageToken}:{})}));
+      files.push(...(page.files||[]));pageToken=page.nextPageToken||'';
+    }while(pageToken);
+    return files;
+  }
+  const marker=(k,v)=>"appProperties has { key='"+quote(k)+"' and value='"+quote(v)+"' }";
+  async function ensureFolder(){
+    if(folderId)return folderId;
+    const q="mimeType = 'application/vnd.google-apps.folder' and "+marker('gisApp',TAG)+' and '+marker('purpose','root');
+    const folders=await list(q);
+    if(folders.length>1)throw new Error('전용 폴더가 여러 개 있습니다. 중복 폴더 확인이 필요합니다.');
+    const file=folders[0]||await json(API+'files?fields=id,name',body({name:FOLDER,mimeType:'application/vnd.google-apps.folder',appProperties:{...PROP,purpose:'root'}}));
+    if(!file.id)throw new Error('폴더 ID가 없습니다.');
+    folderId=file.id;return folderId;
+  }
+  async function put(parent,name,blob,properties){
+    const boundary='gis_'+crypto.randomUUID();
+    const meta={name,parents:[parent],mimeType:blob.type,appProperties:{...PROP,...properties}};
+    const payload=new Blob(['--'+boundary+'\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n',JSON.stringify(meta),'\r\n--'+boundary+'\r\nContent-Type: '+blob.type+'\r\n\r\n',blob,'\r\n--'+boundary+'--\r\n']);
+    return json(UPLOAD+'?uploadType=multipart&fields=id,name,size',{method:'POST',headers:{'Content-Type':'multipart/related; boundary='+boundary},body:payload});
+  }
+  async function trash(id){return json(API+'files/'+encodeURIComponent(id)+'?fields=id,trashed',{method:'PATCH',headers:{'Content-Type':'application/json'},body:'{"trashed":true}'});}
+  async function test(){
+    const parent=await ensureFolder();
+    status('전용 폴더 확인 완료 · 테스트 파일 생성 중');
+    const nonce=crypto.randomUUID();
+    const data=new Blob(['HIGHWAY GIS CONNECTION TEST '+nonce],{type:'text/plain'});
+    let file;
+    try{
+      file=await put(parent,'GIS-connection-test-'+nonce+'.txt',data,{purpose:'connection-test',testId:nonce});
+      const found=await list("'"+quote(parent)+"' in parents and "+marker('testId',nonce));
+      if(!found.some(f=>f.id===file.id))throw new Error('업로드 파일 목록 확인 실패');
+      const actual=await call(API+'files/'+encodeURIComponent(file.id)+'?alt=media').then(r=>r.text());
+      if(actual!==await data.text())throw new Error('다운로드 내용 불일치');
+      const removed=await trash(file.id);
+      if(!removed.trashed)throw new Error('테스트 파일 휴지통 이동 실패');
+      file=null;
+      status('연결 성공 · 전용 폴더 생성/조회 · 업로드/읽기 검증 · 테스트 파일 휴지통 이동 완료');
+    }finally{
+      if(file?.id){try{await trash(file.id);}catch{status('테스트 파일 정리 실패. 전용 폴더의 GIS-connection-test 파일을 확인하세요.');}}
+    }
+  }
+  function sdk(){
+    if(root.google?.accounts?.oauth2)return Promise.resolve();
+    if(!loading)loading=new Promise((resolve,reject)=>{
+      const script=document.createElement('script');
+      script.src='https://accounts.google.com/gsi/client';script.async=true;
+      let timer=setTimeout(()=>fail(),20000);
+      function fail(){clearTimeout(timer);script.remove();loading=null;reject(new Error('Google 로그인 SDK를 불러올 수 없습니다. 네트워크 또는 브라우저 차단을 확인하세요.'));}
+      script.onload=()=>{clearTimeout(timer);if(root.google?.accounts?.oauth2)resolve();else fail();};script.onerror=fail;
+      document.head.append(script);
+    });
+    return loading;
+  }
+  async function runTest(){
+    if(active)return;
+    active=true;update();
+    try{await test();}catch(e){status(e.message||'연결 테스트 실패');}
+    finally{active=false;update();}
+  }
+  function prepareClient(){
+    if(client)return;
+    client=root.google.accounts.oauth2.initTokenClient({
+      client_id:CLIENT,scope:SCOPE,include_granted_scopes:false,
+      callback:async response=>{
+        active=false;
+        if(response.error){disconnect();status('Google 승인 실패: '+response.error);return;}
+        if(!root.google.accounts.oauth2.hasGrantedAllScopes(response,SCOPE)){disconnect();status('Drive 파일 권한을 허용해야 합니다.');return;}
+        token=response.access_token;expires=Date.now()+Number(response.expires_in||3600)*1000;folderId='';
+        status('승인 완료 · 전용 폴더 확인 중');update();
+        await runTest();
+      },
+      error_callback:error=>{active=false;update();status('로그인 창: '+(error.type||'실패')+' · 다시 연결할 수 있습니다.');}
+    });
+  }
+  function install(){
+    const host=document.getElementById('tab-layers');
+    if(!host||document.getElementById('gis-drive-panel'))return;
+    const panel=document.createElement('section');panel.id='gis-drive-panel';
+    panel.style.cssText='background:#0f172a;border:1px solid #334155;border-radius:10px;padding:12px;color:#e2e8f0;font-size:12px;display:grid;gap:8px';
+    const heading=document.createElement('strong');heading.textContent='현장사진 · 현장기록';heading.style.cssText='font-size:13px;color:#f1f5f9';panel.append(heading);
+    const indicator=document.createElement('div');indicator.setAttribute('role','status');indicator.textContent='Google Drive 미연결';indicator.style.cssText='line-height:1.5;overflow-wrap:anywhere;color:#94a3b8';panel.append(indicator);
+    status=message=>{indicator.textContent=message;};
+    const actions=document.createElement('div');actions.style.cssText='display:flex;gap:6px;flex-wrap:wrap';panel.append(actions);
+    function button(label,handler,primary=false){
+      const b=document.createElement('button');b.type='button';b.textContent=label;b.style.cssText='border:1px solid #475569;background:'+(primary?'#0369a1':'#1e293b')+';color:white;border-radius:6px;padding:8px 10px;font-size:12px;min-height:38px';b.onclick=handler;actions.append(b);return b;
+    }
+    const connect=button('Google Drive 연결 준비',async()=>{
+      if(!client){
+        connect.disabled=true;status('Google 로그인 준비 중...');
+        try{await sdk();prepareClient();status('준비 완료. Google Drive 연결 버튼을 눌러 사진용 계정을 선택하세요.');}
+        catch(e){status(e.message);}
+        finally{update();}
+        return;
+      }
+      active=true;update();status('Google 계정 승인 대기 중');
+      try{client.requestAccessToken({prompt:'consent select_account'});}catch(e){active=false;update();status('로그인 창을 열지 못했습니다. 팝업 차단을 확인하세요.');}
+    },true);
+    const check=button('연결 재검증',()=>void runTest());
+    const off=button('연결 해제',()=>{disconnect();status('연결 해제됨 · Drive의 파일은 유지됩니다.');});
+    const folder=button('Drive 전용 폴더 ↗',()=>{if(folderId)root.open('https://drive.google.com/drive/folders/'+encodeURIComponent(folderId),'_blank','noopener,noreferrer');});
+    const note=document.createElement('p');note.textContent='사진용 계정만 선택하세요. 이 앱이 만든 파일에만 접근합니다. 현재는 임의 테스트 파일만 사용하며 업무 사진은 전송하지 않습니다.';note.style.cssText='font-size:11px;line-height:1.5;color:#94a3b8;margin:0';panel.append(note);
+    update=()=>{connect.disabled=active;connect.textContent=client?(connected()?'다른 계정 연결':'Google Drive 연결'):'Google Drive 연결 준비';check.disabled=active||!connected();off.disabled=active||!connected();folder.disabled=!folderId||active;for(const b of actions.children)b.style.opacity=b.disabled?'.5':'1';};
+    host.prepend(panel);update();
+    if(new URLSearchParams(location.search).get('drive')==='connect'){
+      // Direct connection link: show the same panel above the map on desktop and mobile.
+      const home=panel.parentNode;
+      panel.style.cssText+=';position:fixed;z-index:100000;top:12%;left:50%;transform:translateX(-50%);width:min(92vw,440px);box-shadow:0 15px 60px #0009';
+      document.body.append(panel);
+      button('패널 닫기',()=>{panel.style.cssText='background:#0f172a;border:1px solid #334155;border-radius:10px;padding:12px;color:#e2e8f0;font-size:12px;display:grid;gap:8px';home.prepend(panel);});
+      connect.click();
+    }
+  }
+  root.HighwayFieldDrive=Object.freeze({version:'v0.1-connect',connected,disconnect});
+  if(document.readyState==='loading')document.addEventListener('DOMContentLoaded',install,{once:true});else install();
+})(globalThis);
