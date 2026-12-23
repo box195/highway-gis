@@ -1,39 +1,79 @@
-// HIGHWAY-GIS GOOGLE DRIVE PHOTOS MODULE (v2.0)
-// Independent coordinate-based photo layer backed by Google Drive API v3 (drive.readonly).
-// - Zero facility linking: photos never attach to manholes, handholes, or other GIS assets.
-// - Zero user-entered folder IDs or client IDs: auto-discovers the designated folder after OAuth.
-// - API imageMediaMetadata first; downloads original bytes ONLY for missing EXIF or on-demand viewing.
-// - Never stores OAuth tokens, refresh tokens, client secrets, photo binaries, or GPS coordinates in code/storage.
+// HIGHWAY-GIS FIELD PHOTOS & COORDINATE RECORDS MODULE (v3.0)
+// Independent coordinate-based layer backed by Google Drive API v3:
+// - READ_SCOPE  (drive.readonly): lists & reads existing field photos (originals never modified/deleted).
+// - WRITE_SCOPE (drive.file):     creates & updates ONLY the app-managed gis-field-records.json file.
+// - Never stores OAuth tokens, refresh tokens, client secrets, photo binaries, or real coordinates in repo code.
 // - Never substitutes filename or Drive created/modified time for actual capture timestamp.
+// - Zero facility linking: completely independent from manholes/handholes/other GIS layers.
 (function (root) {
   'use strict';
 
-  const VERSION = 'v2.0-drive-photos';
+  const VERSION = 'v3.0-field-records';
   const CLIENT_ID = '580980978883-famlfm07johm3pui3tfe3u88ohfjpe0p.apps.googleusercontent.com';
   const TARGET_FOLDER_NAME = 'GIS_현장기록';
-  const SCOPE = 'https://www.googleapis.com/auth/drive.readonly';
+  const RECORDS_FILENAME = 'gis-field-records.json';
+  const SCHEMA_VERSION = 1;
+  const READ_SCOPE = 'https://www.googleapis.com/auth/drive.readonly';
+  const WRITE_SCOPE = 'https://www.googleapis.com/auth/drive.file';
+  const FULL_SCOPE = READ_SCOPE + ' ' + WRITE_SCOPE;
+
   const API = 'https://www.googleapis.com/drive/v3';
-  const LIST_FIELDS = 'nextPageToken,files(id,name,size,mimeType,createdTime,modifiedTime,description,imageMediaMetadata(time,location,width,height,rotation),thumbnailLink)';
-  const AUTH_HINT_KEY = 'highway_gis_drive_auth_hint_v2'; // Stores only '1' flag (never tokens/coords).
-  const OVERRIDES_KEY = 'highway_gis_drive_photo_overrides_v2'; // Stores only {category,region,note,updatedAt} by Drive file ID.
-  const LEGACY_OVERRIDES_KEY = 'highway_gis_drive_photo_overrides_v1';
+  const UPLOAD_API = 'https://www.googleapis.com/upload/drive/v3/files';
+  const LIST_FIELDS = 'nextPageToken,files(id,name,size,mimeType,createdTime,modifiedTime,imageMediaMetadata(time,location,width,height,rotation),thumbnailLink)';
+
+  const AUTH_HINT_KEY = 'highway_gis_drive_auth_hint_v2';
+  const CACHE_KEY = 'highway_gis_field_records_cache_v3'; // Temporary recovery/cache buffer only (cleared on disconnect).
+  const LEGACY_V2_KEY = 'highway_gis_drive_photo_overrides_v2';
+  const LEGACY_V1_KEY = 'highway_gis_drive_photo_overrides_v1';
 
   const MAX_FULL_CACHE = 20;
   const MAX_THUMB_CACHE = 160;
   const EXIF_CONCURRENCY = 3;
   const THUMB_CONCURRENCY = 3;
-  const DEFAULT_GROUP_METERS = 35;
+  const GROUP_RADIUS_METERS = 35;
 
-  const CATEGORIES = Object.freeze({
-    unclassified: { label: '미분류', color: '#64748b', short: '?' },
-    entry: { label: '진입로', color: '#7c3aed', short: '진' },
-    parking: { label: '정차 위치', color: '#15803d', short: 'P' },
-    shoulder: { label: '갓길', color: '#d97706', short: '갓' },
-    emergency_bay: { label: '비상주차대', color: '#0891b2', short: '비' },
-    other: { label: '기타', color: '#ea580c', short: '기' }
+  // Ordered 11 field record categories with high-contrast colors for map visibility.
+  const CATEGORY_LIST = Object.freeze([
+    Object.freeze({ key: '미분류', color: '#64748b' }),
+    Object.freeze({ key: '선로', color: '#2563eb' }),
+    Object.freeze({ key: '맨홀', color: '#7c3aed' }),
+    Object.freeze({ key: '함체', color: '#a21caf' }),
+    Object.freeze({ key: '시설물', color: '#0d9488' }),
+    Object.freeze({ key: '선탐', color: '#ec4899' }),
+    Object.freeze({ key: '접속', color: '#dc2626' }),
+    Object.freeze({ key: '진입로', color: '#16a34a' }),
+    Object.freeze({ key: '갓길', color: '#f59e0b' }),
+    Object.freeze({ key: '비주대', color: '#0ea5e9' }),
+    Object.freeze({ key: '기타', color: '#c2410c' })
+  ]);
+
+  const CATEGORY_MAP = Object.freeze(
+    CATEGORY_LIST.reduce((acc, item) => { acc[item.key] = item; return acc; }, {})
+  );
+
+  const LEGACY_CATEGORY_MAP = Object.freeze({
+    unclassified: '미분류',
+    entry: '진입로',
+    parking: '비주대',
+    shoulder: '갓길',
+    emergency_bay: '비주대',
+    facility: '시설물',
+    other: '기타'
   });
 
-  // ---------------- Pure utility & domain functions ----------------
+  // ---------------- Pure helpers & domain logic ----------------
+
+  function normalizeCategory(raw) {
+    const s = String(raw || '').trim();
+    if (!s) return '미분류';
+    if (CATEGORY_MAP[s]) return s;
+    if (LEGACY_CATEGORY_MAP[s]) return LEGACY_CATEGORY_MAP[s];
+    return '미분류';
+  }
+
+  function categoryColor(cat) {
+    return (CATEGORY_MAP[normalizeCategory(cat)] || CATEGORY_MAP['미분류']).color;
+  }
 
   function extractFolderId(raw) {
     const s = String(raw || '').trim();
@@ -53,6 +93,27 @@
     if (lat < -90 || lat > 90 || lng < -180 || lng > 180) return false;
     if (lat === 0 && lng === 0) return false;
     return true;
+  }
+
+  function parseCoordInput(latRaw, lngRaw) {
+    const ls = String(latRaw == null ? '' : latRaw).trim();
+    const gs = String(lngRaw == null ? '' : lngRaw).trim();
+    if (!ls || !gs) return { ok: false, error: '위도와 경도를 모두 입력하세요.' };
+    if (!/^-?\d+(?:\.\d+)?$/.test(ls) || !/^-?\d+(?:\.\d+)?$/.test(gs)) {
+      return { ok: false, error: '좌표는 숫자 형식으로 입력하세요 (예: 37.474703).' };
+    }
+    const lat = Number(ls);
+    const lng = Number(gs);
+    if (!Number.isFinite(lat) || lat < -90 || lat > 90) {
+      return { ok: false, error: '위도는 -90 ~ 90 범위여야 합니다.' };
+    }
+    if (!Number.isFinite(lng) || lng < -180 || lng > 180) {
+      return { ok: false, error: '경도는 -180 ~ 180 범위여야 합니다.' };
+    }
+    if (lat === 0 && lng === 0) {
+      return { ok: false, error: '(0, 0) 좌표는 사용할 수 없습니다.' };
+    }
+    return { ok: true, lat: Number(lat.toFixed(7)), lng: Number(lng.toFixed(7)) };
   }
 
   function distanceMeters(a, b) {
@@ -89,6 +150,39 @@
       raw: date + ' ' + time + (cleanOffset ? ' ' + cleanOffset : ''),
       offset: cleanOffset || null
     };
+  }
+
+  function isoToLocalDate(iso) {
+    if (!iso) return null;
+    const d = new Date(iso);
+    if (!Number.isFinite(d.getTime())) return null;
+    const y = d.getFullYear();
+    const m = String(d.getMonth() + 1).padStart(2, '0');
+    const day = String(d.getDate()).padStart(2, '0');
+    return y + '-' + m + '-' + day;
+  }
+
+  function isoToLocalDisplay(iso) {
+    if (!iso) return '-';
+    const d = new Date(iso);
+    if (!Number.isFinite(d.getTime())) return String(iso);
+    const y = d.getFullYear();
+    const m = String(d.getMonth() + 1).padStart(2, '0');
+    const day = String(d.getDate()).padStart(2, '0');
+    const hh = String(d.getHours()).padStart(2, '0');
+    const mm = String(d.getMinutes()).padStart(2, '0');
+    const ss = String(d.getSeconds()).padStart(2, '0');
+    return y + '-' + m + '-' + day + ' ' + hh + ':' + mm + ':' + ss;
+  }
+
+  function makeUuid() {
+    try {
+      if (root.crypto && typeof root.crypto.randomUUID === 'function') return root.crypto.randomUUID();
+    } catch {}
+    return 'xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx'.replace(/[xy]/g, ch => {
+      const r = Math.random() * 16 | 0;
+      return (ch === 'x' ? r : (r & 0x3 | 0x8)).toString(16);
+    });
   }
 
   // Bounds-checked JPEG APP1 EXIF parser (reused from verified drive-api-test.html).
@@ -206,58 +300,158 @@
     return out;
   }
 
-  // Never forces a classification from filenames: photos remain 'unclassified' until explicitly set.
-  function classifyPhoto(meta, manualCategory) {
-    if (manualCategory && CATEGORIES[manualCategory]) {
-      return { key: manualCategory, source: manualCategory === 'unclassified' ? 'none' : 'manual' };
-    }
-    return { key: 'unclassified', source: 'none' };
+  // ---------------- Shared records schema normalization & conflict-safe merge ----------------
+
+  function emptyRecordsDoc() {
+    return { schemaVersion: SCHEMA_VERSION, photos: {}, manualRecords: [], deletedManualIds: {} };
   }
 
-  // Marks likely duplicate photos by (capture date+time, rounded coords, byte size).
+  function toMillis(iso) {
+    if (!iso) return 0;
+    const t = Date.parse(iso);
+    return Number.isFinite(t) ? t : 0;
+  }
+
+  function normalizeOverrideLocation(loc) {
+    if (!loc || typeof loc !== 'object') return null;
+    if (!isValidPos(loc)) return null;
+    return { lat: Number(Number(loc.lat).toFixed(7)), lng: Number(Number(loc.lng).toFixed(7)) };
+  }
+
+  function normalizePhotoMeta(entry) {
+    if (!entry || typeof entry !== 'object') return null;
+    const cat = normalizeCategory(entry.category);
+    const memo = typeof entry.memo === 'string'
+      ? entry.memo.trim().slice(0, 1000)
+      : (typeof entry.note === 'string' ? entry.note.trim().slice(0, 1000) : '');
+    const overrideLocation = normalizeOverrideLocation(entry.overrideLocation);
+    const updatedAt = typeof entry.updatedAt === 'string' && toMillis(entry.updatedAt) > 0
+      ? entry.updatedAt
+      : (typeof entry.updatedAt === 'number' && Number.isFinite(entry.updatedAt)
+        ? new Date(entry.updatedAt).toISOString()
+        : '');
+    return { category: cat, memo, overrideLocation, updatedAt };
+  }
+
+  function normalizeManualRecord(rec) {
+    if (!rec || typeof rec !== 'object' || typeof rec.id !== 'string' || !rec.id.trim()) return null;
+    if (!isValidPos(rec)) return null;
+    const now = new Date().toISOString();
+    const createdAt = typeof rec.createdAt === 'string' && toMillis(rec.createdAt) > 0 ? rec.createdAt : now;
+    const updatedAt = typeof rec.updatedAt === 'string' && toMillis(rec.updatedAt) > 0 ? rec.updatedAt : createdAt;
+    return {
+      id: rec.id.trim(),
+      category: normalizeCategory(rec.category),
+      lat: Number(Number(rec.lat).toFixed(7)),
+      lng: Number(Number(rec.lng).toFixed(7)),
+      memo: typeof rec.memo === 'string' ? rec.memo.trim().slice(0, 1000) : '',
+      createdAt,
+      updatedAt
+    };
+  }
+
+  function normalizeRecordsDoc(raw) {
+    const doc = emptyRecordsDoc();
+    if (!raw || typeof raw !== 'object') return doc;
+    if (raw.photos && typeof raw.photos === 'object') {
+      for (const [id, entry] of Object.entries(raw.photos)) {
+        if (!id) continue;
+        const clean = normalizePhotoMeta(entry);
+        if (clean) doc.photos[id] = clean;
+      }
+    }
+    const seenManual = new Map();
+    if (Array.isArray(raw.manualRecords)) {
+      for (const item of raw.manualRecords) {
+        const clean = normalizeManualRecord(item);
+        if (!clean) continue;
+        const prev = seenManual.get(clean.id);
+        if (!prev || toMillis(clean.updatedAt) >= toMillis(prev.updatedAt)) {
+          seenManual.set(clean.id, clean);
+        }
+      }
+    }
+    doc.manualRecords = [...seenManual.values()];
+    if (raw.deletedManualIds && typeof raw.deletedManualIds === 'object') {
+      for (const [id, ts] of Object.entries(raw.deletedManualIds)) {
+        if (id && typeof ts === 'string' && toMillis(ts) > 0) {
+          doc.deletedManualIds[id] = ts;
+        }
+      }
+    }
+    return doc;
+  }
+
+  // Conflict-safe LWW merge with tombstone support for deleted manual records.
+  function mergeRecordsDocs(baseRaw, incomingRaw) {
+    const base = normalizeRecordsDoc(baseRaw);
+    const inc = normalizeRecordsDoc(incomingRaw);
+    const out = emptyRecordsDoc();
+
+    const photoIds = new Set([...Object.keys(base.photos), ...Object.keys(inc.photos)]);
+    for (const id of photoIds) {
+      const a = base.photos[id];
+      const b = inc.photos[id];
+      if (a && !b) out.photos[id] = a;
+      else if (!a && b) out.photos[id] = b;
+      else {
+        out.photos[id] = toMillis(b.updatedAt) >= toMillis(a.updatedAt) ? b : a;
+      }
+    }
+
+    const tombIds = new Set([...Object.keys(base.deletedManualIds), ...Object.keys(inc.deletedManualIds)]);
+    for (const id of tombIds) {
+      const ta = toMillis(base.deletedManualIds[id]);
+      const tb = toMillis(inc.deletedManualIds[id]);
+      if (ta || tb) out.deletedManualIds[id] = tb >= ta ? inc.deletedManualIds[id] : base.deletedManualIds[id];
+    }
+
+    const manualMap = new Map();
+    for (const rec of base.manualRecords) manualMap.set(rec.id, rec);
+    for (const rec of inc.manualRecords) {
+      const prev = manualMap.get(rec.id);
+      if (!prev || toMillis(rec.updatedAt) >= toMillis(prev.updatedAt)) {
+        manualMap.set(rec.id, rec);
+      }
+    }
+    for (const [id, rec] of manualMap.entries()) {
+      const deletedMs = toMillis(out.deletedManualIds[id]);
+      if (deletedMs && deletedMs >= toMillis(rec.updatedAt)) continue;
+      out.manualRecords.push(rec);
+    }
+    out.manualRecords.sort((a, b) => toMillis(b.createdAt) - toMillis(a.createdAt));
+    return out;
+  }
+
   function detectDuplicates(photos) {
     const seen = new Map();
     const dupIds = new Set();
     for (const p of photos) {
       if (!p.date || !p.time || !isValidPos(p) || !p.size) continue;
-      const sig = [
-        p.date, p.time,
-        p.lat.toFixed(5), p.lng.toFixed(5),
-        String(p.size)
-      ].join('|');
-      if (seen.has(sig)) {
-        dupIds.add(seen.get(sig));
-        dupIds.add(p.id);
-      } else {
-        seen.set(sig, p.id);
-      }
+      const sig = [p.date, p.time, p.lat.toFixed(5), p.lng.toFixed(5), String(p.size)].join('|');
+      if (seen.has(sig)) { dupIds.add(seen.get(sig)); dupIds.add(p.id); }
+      else seen.set(sig, p.id);
     }
     return dupIds;
   }
 
-  function groupPhotos(photos, options) {
-    const opts = options || {};
-    const radius = opts.maxDistanceMeters == null ? DEFAULT_GROUP_METERS : Number(opts.maxDistanceMeters);
-    const sameDate = opts.sameDateOnly !== false;
+  function groupPhotos(photos) {
     const sorted = [...photos].sort((a, b) => {
       const ka = (a.date || '9999-99-99') + ' ' + (a.time || '99:99:99') + ' ' + (a.name || '');
       const kb = (b.date || '9999-99-99') + ' ' + (b.time || '99:99:99') + ' ' + (b.name || '');
       return ka.localeCompare(kb);
     });
-
     const groups = [];
     for (const p of sorted) {
       if (!isValidPos(p)) continue;
       let target = null;
-      if (radius > 0) {
-        let bestDist = Infinity;
-        for (const g of groups) {
-          if (sameDate && g.date !== (p.date || null)) continue;
-          const d = distanceMeters(p, g);
-          if (d <= radius && d < bestDist) {
-            bestDist = d;
-            target = g;
-          }
+      let bestDist = Infinity;
+      for (const g of groups) {
+        if (g.date !== (p.date || null)) continue;
+        const d = distanceMeters(p, g);
+        if (d <= GROUP_RADIUS_METERS && d < bestDist) {
+          bestDist = d;
+          target = g;
         }
       }
       if (!target) {
@@ -279,98 +473,46 @@
         target.lng = target._sumLng / target.photos.length;
       }
     }
-
     for (const g of groups) {
       delete g._sumLat;
       delete g._sumLng;
       const counts = {};
-      let dominant = 'unclassified';
+      let dominant = '미분류';
       let best = 0;
       for (const p of g.photos) {
-        const c = p.category || 'unclassified';
+        const c = normalizeCategory(p.category);
         counts[c] = (counts[c] || 0) + 1;
-        if (counts[c] > best || (counts[c] === best && dominant === 'unclassified' && c !== 'unclassified')) {
+        if (counts[c] > best || (counts[c] === best && dominant === '미분류' && c !== '미분류')) {
           best = counts[c];
           dominant = c;
         }
       }
-      g.categoryCounts = counts;
       g.dominantCategory = dominant;
-      g.region = g.photos.find(x => x.region)?.region || '';
       g.hasDuplicate = g.photos.some(x => x.isDuplicate);
     }
     return groups;
   }
 
-  function filterPhotos(photos, criteria) {
+  // Simplified search filter: memo content ONLY, capture/created date range, category.
+  function filterRecords(items, criteria, getDateFn) {
     const c = criteria || {};
-    const q = String(c.query || '').trim().toLowerCase();
+    const q = String(c.memo || '').trim().toLowerCase();
     const dateFrom = c.dateFrom || '';
     const dateTo = c.dateTo || '';
     const category = c.category || '';
-    const region = c.region || '';
-    const statusFilter = c.statusFilter || ''; // '', 'duplicate', 'no_gps', 'no_date'
-    const near = c.near && isValidPos(c.near) && Number(c.near.radius) > 0 ? c.near : null;
-    const bounds = c.bounds || null;
-
-    return photos.filter(p => {
-      if (statusFilter === 'no_gps' && isValidPos(p)) return false;
-      if (statusFilter === 'no_date' && p.date) return false;
-      if (statusFilter === 'duplicate' && !p.isDuplicate) return false;
-
-      if (c.hideNoGps && !isValidPos(p)) return false;
-      if (dateFrom && (!p.date || p.date < dateFrom)) return false;
-      if (dateTo && (!p.date || p.date > dateTo)) return false;
-      if (category && p.category !== category) return false;
-      if (region === '__none__' && p.region) return false;
-      if (region && region !== '__none__' && p.region !== region) return false;
-
-      if (near) {
-        if (!isValidPos(p) || distanceMeters(near, p) > Number(near.radius)) return false;
-      }
-      if (bounds && isValidPos(p)) {
-        if (typeof bounds.contains === 'function' && !bounds.contains([p.lat, p.lng])) return false;
-      }
-      if (q) {
-        const hay = [
-          p.name, p.description, p.note, p.date, p.region,
-          CATEGORIES[p.category]?.label
-        ].filter(Boolean).join(' ').toLowerCase();
-        if (!hay.includes(q)) return false;
-      }
+    return items.filter(item => {
+      const dt = getDateFn(item);
+      if (dateFrom && (!dt || dt < dateFrom)) return false;
+      if (dateTo && (!dt || dt > dateTo)) return false;
+      if (category && normalizeCategory(item.category) !== category) return false;
+      if (q && !String(item.memo || '').toLowerCase().includes(q)) return false;
       return true;
     });
   }
 
-  function sanitizeOverrides(raw) {
-    const out = {};
-    if (!raw || typeof raw !== 'object') return out;
-    for (const [fileId, entry] of Object.entries(raw)) {
-      if (!fileId || !entry || typeof entry !== 'object') continue;
-      const clean = {};
-      if (typeof entry.category === 'string' && CATEGORIES[entry.category]) clean.category = entry.category;
-      if (typeof entry.region === 'string' && entry.region.trim()) clean.region = entry.region.trim().slice(0, 60);
-      if (typeof entry.note === 'string' && entry.note.trim()) clean.note = entry.note.trim().slice(0, 500);
-      if (Number.isFinite(Number(entry.updatedAt))) clean.updatedAt = Number(entry.updatedAt);
-      if (clean.category || clean.region || clean.note) out[fileId] = clean;
-    }
-    return out;
-  }
-
-  function mergeOverrides(base, incoming) {
-    const merged = sanitizeOverrides(base);
-    const inc = sanitizeOverrides(incoming);
-    for (const [fileId, entry] of Object.entries(inc)) {
-      const prev = merged[fileId];
-      if (!prev || (entry.updatedAt || 0) >= (prev.updatedAt || 0)) {
-        merged[fileId] = { ...(prev || {}), ...entry };
-      }
-    }
-    return merged;
-  }
-
   function isImageDriveFile(f) {
     if (!f || !f.id) return false;
+    if (f.name === RECORDS_FILENAME) return false;
     if (String(f.mimeType || '').startsWith('image/')) return true;
     return /\.(jpe?g|png|webp|heic|heif|bmp|gif)$/i.test(String(f.name || ''));
   }
@@ -383,20 +525,48 @@
     return (n / (1024 * 1024)).toFixed(2) + ' MB';
   }
 
+  function convertLegacyOverridesToPhotos(raw) {
+    const out = {};
+    if (!raw || typeof raw !== 'object') return out;
+    for (const [fileId, entry] of Object.entries(raw)) {
+      if (!fileId || !entry || typeof entry !== 'object') continue;
+      const cat = normalizeCategory(entry.category);
+      const memo = typeof entry.memo === 'string' ? entry.memo.trim() : (typeof entry.note === 'string' ? entry.note.trim() : '');
+      if (cat === '미분류' && !memo) continue;
+      out[fileId] = {
+        category: cat,
+        memo,
+        overrideLocation: null,
+        updatedAt: Number.isFinite(Number(entry.updatedAt))
+          ? new Date(Number(entry.updatedAt)).toISOString()
+          : new Date().toISOString()
+      };
+    }
+    return out;
+  }
+
   const publicApi = {
     version: VERSION,
-    CATEGORIES,
+    SCHEMA_VERSION,
+    RECORDS_FILENAME,
+    CATEGORY_LIST,
+    CATEGORY_MAP,
+    normalizeCategory,
+    categoryColor,
     extractFolderId,
     isValidPos,
+    parseCoordInput,
     distanceMeters,
     parseDriveDateTime,
+    isoToLocalDate,
     parseExif,
-    classifyPhoto,
+    emptyRecordsDoc,
+    normalizeRecordsDoc,
+    mergeRecordsDocs,
+    convertLegacyOverridesToPhotos,
     detectDuplicates,
     groupPhotos,
-    filterPhotos,
-    sanitizeOverrides,
-    mergeOverrides,
+    filterRecords,
     isImageDriveFile
   };
 
@@ -405,9 +575,10 @@
     return;
   }
 
-  // ---------------- Runtime state (tokens & photo data strictly in memory) ----------------
+  // ---------------- Runtime state (tokens & photo binaries strictly in memory) ----------------
 
   let token = '';
+  let grantedScopeStr = '';
   let expiresAt = 0;
   let tokenClient = null;
   let sdkLoading = null;
@@ -415,25 +586,31 @@
   let silentTried = false;
   let refreshTimer = null;
   let syncing = false;
+  let saving = false;
   let syncAbort = 0;
   let resolvedFolderId = '';
+  let recordsFileId = '';
   let hashFolderOverride = readHashFolder();
-  let lastStatusMsg = '현장사진 레이어를 체크하면 Google Drive에서 사진을 자동으로 불러옵니다.';
+  let lastStatusMsg = '현장사진 레이어를 체크하면 Google Drive에서 사진과 기록을 불러옵니다.';
   let needsUserApproval = false;
+  let pendingWriteAction = null;
 
   const photoMap = new Map();
+  let recordsDoc = loadCachedDoc();
+  let pendingPatch = emptyRecordsDoc();
+  let hasDirtyPending = false;
+  let legacyMigrationData = loadLegacyMigration();
+
   let derivedPhotos = [];
   let currentGroups = [];
-  let overrides = loadOverrides();
+  let activeFilters = { memo: '', dateFrom: '', dateTo: '', category: '' };
 
-  // Bounded LRU Blob caches (revoked on eviction, disconnect, or pagehide)
   const fullBlobCache = new Map();
   const thumbBlobCache = new Map();
   const thumbInFlight = new Map();
   let thumbActiveCount = 0;
   const thumbQueue = [];
 
-  // Map & UI references
   let mapRef = null;
   let photoLayer = null;
   let layerVisible = false;
@@ -441,10 +618,13 @@
   let countEl = null;
   let manageBtn = null;
   let ui = null;
+  let viewMode = 'list'; // 'list' | 'photo' | 'group' | 'manual-edit'
   let activeGroup = null;
+  let activePhotoId = null;
+  let activeManualDraft = null;
+  let cancelMapPick = null;
   let lightboxState = null;
   let listLimit = 80;
-  let coordFilter = null;
   let thumbObserver = null;
 
   function readHashFolder() {
@@ -457,7 +637,6 @@
   function hasAuthHint() {
     try { return localStorage.getItem(AUTH_HINT_KEY) === '1'; } catch { return false; }
   }
-
   function setAuthHint(val) {
     try {
       if (val) localStorage.setItem(AUTH_HINT_KEY, '1');
@@ -465,41 +644,40 @@
     } catch {}
   }
 
-  function loadOverrides() {
+  function loadCachedDoc() {
     try {
-      const v2 = localStorage.getItem(OVERRIDES_KEY);
-      if (v2) return sanitizeOverrides(JSON.parse(v2));
-      // Migrate category & note from v1 if present (keeping only non-facility fields).
-      const v1 = localStorage.getItem(LEGACY_OVERRIDES_KEY);
-      if (v1) {
-        const parsed = JSON.parse(v1);
-        const migrated = {};
-        if (parsed && typeof parsed === 'object') {
-          for (const [id, item] of Object.entries(parsed)) {
-            if (!item || typeof item !== 'object') continue;
-            const cat = item.category === 'facility' ? 'other' : item.category;
-            migrated[id] = { category: cat, note: item.note };
-          }
-        }
-        return sanitizeOverrides(migrated);
-      }
-      return {};
-    } catch { return {}; }
+      const raw = localStorage.getItem(CACHE_KEY);
+      if (!raw) return emptyRecordsDoc();
+      return normalizeRecordsDoc(JSON.parse(raw));
+    } catch { return emptyRecordsDoc(); }
+  }
+  function saveCachedDoc() {
+    try { localStorage.setItem(CACHE_KEY, JSON.stringify(recordsDoc)); } catch {}
   }
 
-  function saveOverrides() {
-    try { localStorage.setItem(OVERRIDES_KEY, JSON.stringify(overrides)); } catch {}
+  function loadLegacyMigration() {
+    try {
+      const raw = localStorage.getItem(LEGACY_V2_KEY) || localStorage.getItem(LEGACY_V1_KEY);
+      if (!raw) return null;
+      const converted = convertLegacyOverridesToPhotos(JSON.parse(raw));
+      return Object.keys(converted).length ? converted : null;
+    } catch { return null; }
+  }
+  function clearLegacyMigration() {
+    legacyMigrationData = null;
+    try {
+      localStorage.removeItem(LEGACY_V2_KEY);
+      localStorage.removeItem(LEGACY_V1_KEY);
+    } catch {}
   }
 
-  function setOverride(fileId, patch) {
-    const prev = overrides[fileId] || {};
-    const next = { ...prev, ...patch, updatedAt: Date.now() };
-    for (const k of ['category', 'region', 'note']) {
-      if (next[k] === undefined || next[k] === '') delete next[k];
-    }
-    if (next.category || next.region || next.note) overrides[fileId] = next;
-    else delete overrides[fileId];
-    saveOverrides();
+  function hasReadScope() {
+    if (!connected()) return false;
+    return grantedScopeStr.includes(READ_SCOPE);
+  }
+  function hasWriteScope() {
+    if (!connected()) return false;
+    return grantedScopeStr.includes(WRITE_SCOPE);
   }
 
   function cacheSet(map, key, url, max) {
@@ -536,13 +714,16 @@
     refreshTimer = setTimeout(() => {
       if (!layerVisible || document.visibilityState !== 'visible') return;
       if (connected() && Date.now() < expiresAt - 180000) return;
-      requestAuth(true);
+      requestAuth(true, false);
     }, waitMs);
   }
 
-  function setStatus(msg) {
+  function setStatus(msg, tone) {
     lastStatusMsg = msg;
-    if (ui) ui.status.textContent = msg;
+    if (ui) {
+      ui.status.textContent = msg;
+      ui.status.style.color = tone === 'ok' ? '#4ade80' : (tone === 'err' ? '#f87171' : (tone === 'warn' ? '#fbbf24' : '#94a3b8'));
+    }
   }
 
   function connected() {
@@ -550,19 +731,23 @@
   }
 
   function updateCountBadge() {
-    if (countEl) countEl.textContent = String(derivedPhotos.length);
+    if (countEl) countEl.textContent = String(derivedPhotos.length + recordsDoc.manualRecords.length);
   }
 
   function disconnect(reason, keepHint) {
     const prevToken = token;
     clearRefreshTimer();
+    cancelPickMode();
     syncAbort++;
     syncing = false;
     authPending = false;
     needsUserApproval = false;
+    pendingWriteAction = null;
     token = '';
+    grantedScopeStr = '';
     expiresAt = 0;
     resolvedFolderId = '';
+    recordsFileId = '';
     if (!keepHint) setAuthHint(false);
     revokeAllCaches();
     if (prevToken && root.google?.accounts?.oauth2) {
@@ -579,19 +764,13 @@
         const s = document.createElement('script');
         s.src = 'https://accounts.google.com/gsi/client';
         s.async = true;
-        const timer = setTimeout(() => {
-          s.remove(); sdkLoading = null;
-          reject(new Error('Google 로그인 SDK 로드 시간 초과'));
-        }, 20000);
+        const timer = setTimeout(() => { s.remove(); sdkLoading = null; reject(new Error('Google 로그인 SDK 로드 시간 초과')); }, 20000);
         s.onload = () => {
           clearTimeout(timer);
           if (root.google?.accounts?.oauth2) resolve();
           else { sdkLoading = null; reject(new Error('Google 로그인 SDK 초기화 실패')); }
         };
-        s.onerror = () => {
-          clearTimeout(timer); s.remove(); sdkLoading = null;
-          reject(new Error('Google 로그인 SDK를 불러올 수 없습니다.'));
-        };
+        s.onerror = () => { clearTimeout(timer); s.remove(); sdkLoading = null; reject(new Error('Google 로그인 SDK를 불러올 수 없습니다.')); };
         document.head.appendChild(s);
       });
     }
@@ -602,49 +781,55 @@
     if (tokenClient) return tokenClient;
     tokenClient = root.google.accounts.oauth2.initTokenClient({
       client_id: CLIENT_ID,
-      scope: SCOPE,
-      include_granted_scopes: false,
+      scope: FULL_SCOPE,
+      include_granted_scopes: true,
       callback: resp => {
         authPending = false;
         if (resp.error) {
+          needsUserApproval = true;
           const isSilentMiss = resp.error === 'consent_required' || resp.error === 'interaction_required' || resp.error === 'login_required';
-          if (isSilentMiss) {
-            needsUserApproval = true;
-            setStatus('Google 계정 승인이 필요합니다. [Google 승인] 버튼을 눌러 주세요.');
-            openPanel();
-          } else {
-            needsUserApproval = true;
-            setStatus('Google 승인 실패: ' + resp.error);
-          }
+          setStatus(isSilentMiss ? 'Google 계정 승인이 필요합니다. [Google 승인] 버튼을 눌러 주세요.' : ('Google 승인 실패: ' + resp.error), 'warn');
+          openPanel();
           if (ui) updatePanelHeader();
           return;
         }
-        if (!root.google.accounts.oauth2.hasGrantedAllScopes(resp, SCOPE)) {
+        const readOk = root.google.accounts.oauth2.hasGrantedAllScopes(resp, READ_SCOPE);
+        const writeOk = root.google.accounts.oauth2.hasGrantedAllScopes(resp, WRITE_SCOPE);
+        if (!readOk) {
           needsUserApproval = true;
           disconnect('Drive 읽기 권한(drive.readonly)을 허용해야 사진을 조회할 수 있습니다.', true);
           openPanel();
           return;
         }
         token = resp.access_token || '';
+        grantedScopeStr = (readOk ? READ_SCOPE : '') + (writeOk ? ' ' + WRITE_SCOPE : '');
         expiresAt = Date.now() + Number(resp.expires_in || 3600) * 1000;
-        needsUserApproval = false;
+        needsUserApproval = !writeOk;
         setAuthHint(true);
         scheduleProactiveRefresh();
-        setStatus('Google Drive 연결됨 · 사진 동기화 중...');
         if (ui) updatePanelHeader();
-        if (layerVisible || photoMap.size === 0) void syncFolder();
+
+        if (pendingWriteAction && writeOk) {
+          const fn = pendingWriteAction;
+          pendingWriteAction = null;
+          void fn();
+          return;
+        }
+        if (writeOk) setStatus('Google Drive 연결됨 · 사진 및 관리 기록 동기화 중...', 'ok');
+        else setStatus('읽기 권한 연결됨 (저장 시 drive.file 추가 승인 필요)', 'warn');
+        if (layerVisible || photoMap.size === 0) void syncAll();
       },
       error_callback: err => {
         authPending = false;
-        const type = err?.type || 'unknown';
         needsUserApproval = true;
+        const type = err?.type || 'unknown';
         if (type === 'popup_failed_to_open') {
-          setStatus('자동 로그인 창이 차단되었습니다. 우측 창에서 [Google 승인] 버튼을 눌러 주세요.');
+          setStatus('자동 로그인 창이 차단되었습니다. [Google 승인] 버튼을 눌러 주세요.', 'warn');
           openPanel();
         } else if (type === 'popup_closed') {
-          setStatus('로그인 창이 닫혔습니다. 필요 시 [Google 승인] 버튼으로 다시 시도하세요.');
+          setStatus('로그인 창이 닫혔습니다.', 'warn');
         } else {
-          setStatus('로그인 오류: ' + type);
+          setStatus('로그인 오류: ' + type, 'err');
         }
         if (ui) updatePanelHeader();
       }
@@ -652,7 +837,7 @@
     return tokenClient;
   }
 
-  function requestAuth(silentPreferred) {
+  function requestAuth(silentPreferred, forceConsent) {
     if (authPending) return;
     authPending = true;
     setStatus(silentPreferred ? 'Google 인증 확인 중...' : 'Google 계정 승인 대기 중...');
@@ -661,38 +846,38 @@
     const invoke = () => {
       try {
         const client = ensureTokenClient();
-        client.requestAccessToken({ prompt: silentPreferred ? '' : 'select_account' });
+        const prompt = forceConsent ? 'consent' : (silentPreferred ? '' : 'select_account');
+        client.requestAccessToken({ prompt, scope: FULL_SCOPE });
       } catch (err) {
         authPending = false;
         needsUserApproval = true;
-        setStatus(err && err.message ? err.message : 'OAuth 초기화 실패');
+        setStatus(err && err.message ? err.message : 'OAuth 초기화 실패', 'err');
         if (ui) updatePanelHeader();
       }
     };
 
-    // Invoke synchronously inside user gesture when GIS SDK is already loaded (avoids popup blockers).
-    if (root.google?.accounts?.oauth2) {
-      invoke();
-      return;
-    }
-
+    if (root.google?.accounts?.oauth2) { invoke(); return; }
     loadSdk().then(invoke).catch(err => {
       authPending = false;
       needsUserApproval = true;
-      setStatus(err && err.message ? err.message : 'OAuth 초기화 실패');
+      setStatus(err && err.message ? err.message : 'OAuth 초기화 실패', 'err');
       if (ui) updatePanelHeader();
     });
   }
 
-  async function driveFetch(url) {
+  async function driveFetch(url, options) {
     if (!connected()) {
       needsUserApproval = true;
-      setStatus('인증이 만료되었습니다. [Google 승인] 버튼으로 다시 연결하세요.');
+      setStatus('인증이 만료되었습니다. [Google 승인] 버튼으로 다시 연결하세요.', 'warn');
       if (ui) updatePanelHeader();
       throw new Error('인증 만료 또는 미연결');
     }
+    const opts = options || {};
+    const headers = Object.assign({ Authorization: 'Bearer ' + token }, opts.headers || {});
     const resp = await fetch(url, {
-      headers: { Authorization: 'Bearer ' + token },
+      method: opts.method || 'GET',
+      headers,
+      body: opts.body,
       cache: 'no-store',
       credentials: 'omit'
     });
@@ -701,72 +886,202 @@
       expiresAt = 0;
       clearRefreshTimer();
       needsUserApproval = true;
-      setStatus('Google 인증이 만료되었습니다(401). [Google 승인] 버튼으로 다시 연결하세요.');
+      setStatus('Google 인증이 만료되었습니다(401). 다시 승인하세요.', 'warn');
       if (ui) updatePanelHeader();
       throw new Error('Drive API 401 Unauthorized');
     }
     return resp;
   }
 
-  // Discovers the designated photo folder automatically via Drive API (no hardcoded folder ID in public repo).
   async function resolveTargetFolder() {
     if (hashFolderOverride) return hashFolderOverride;
     if (resolvedFolderId) return resolvedFolderId;
     const escaped = TARGET_FOLDER_NAME.replace(/\\/g, '\\\\').replace(/'/g, "\\'");
     const q = "mimeType = 'application/vnd.google-apps.folder' and name = '" + escaped + "' and trashed = false";
     const params = new URLSearchParams({
-      q,
-      pageSize: '10',
-      orderBy: 'modifiedTime desc',
+      q, pageSize: '10', orderBy: 'modifiedTime desc',
       fields: 'files(id,name,modifiedTime)',
-      includeItemsFromAllDrives: 'true',
-      supportsAllDrives: 'true'
+      includeItemsFromAllDrives: 'true', supportsAllDrives: 'true'
     });
     const resp = await driveFetch(API + '/files?' + params.toString());
     const json = await resp.json().catch(() => ({}));
-    if (!resp.ok) {
-      throw new Error('폴더 검색 실패 (HTTP ' + resp.status + ') · ' + (json.error?.message || resp.statusText));
-    }
+    if (!resp.ok) throw new Error('폴더 검색 실패 (HTTP ' + resp.status + ')');
     const folders = Array.isArray(json.files) ? json.files : [];
-    if (!folders.length) {
-      throw new Error("Google Drive에서 '" + TARGET_FOLDER_NAME + "' 폴더를 찾을 수 없습니다. 계정 권한을 확인하세요.");
-    }
+    if (!folders.length) throw new Error("Drive에서 '" + TARGET_FOLDER_NAME + "' 폴더를 찾을 수 없습니다.");
     resolvedFolderId = folders[0].id;
     return resolvedFolderId;
   }
 
+  async function findRecordsFile(folderId) {
+    const escapedName = RECORDS_FILENAME.replace(/\\/g, '\\\\').replace(/'/g, "\\'");
+    const escapedFolder = folderId.replace(/\\/g, '\\\\').replace(/'/g, "\\'");
+    const q = "'" + escapedFolder + "' in parents and name = '" + escapedName + "' and trashed = false";
+    const params = new URLSearchParams({
+      q, pageSize: '5', orderBy: 'modifiedTime desc',
+      fields: 'files(id,name,modifiedTime,size)',
+      includeItemsFromAllDrives: 'true', supportsAllDrives: 'true'
+    });
+    const resp = await driveFetch(API + '/files?' + params.toString());
+    const json = await resp.json().catch(() => ({}));
+    if (!resp.ok) throw new Error('관리 파일 검색 실패 (HTTP ' + resp.status + ')');
+    const files = Array.isArray(json.files) ? json.files : [];
+    return files[0] || null;
+  }
+
+  async function fetchRemoteRecordsDoc(folderId) {
+    const file = await findRecordsFile(folderId);
+    if (!file) { recordsFileId = ''; return emptyRecordsDoc(); }
+    recordsFileId = file.id;
+    const resp = await driveFetch(API + '/files/' + encodeURIComponent(file.id) + '?alt=media&supportsAllDrives=true');
+    if (!resp.ok) throw new Error('관리 파일 읽기 실패 (HTTP ' + resp.status + ')');
+    const text = await resp.text();
+    if (!text.trim()) return emptyRecordsDoc();
+    return normalizeRecordsDoc(JSON.parse(text));
+  }
+
+  async function uploadRecordsDoc(folderId, doc) {
+    const jsonText = JSON.stringify(doc, null, 2);
+    if (!recordsFileId) {
+      const existing = await findRecordsFile(folderId);
+      if (existing) recordsFileId = existing.id;
+    }
+
+    if (recordsFileId) {
+      const resp = await driveFetch(
+        UPLOAD_API + '/' + encodeURIComponent(recordsFileId) + '?uploadType=media&supportsAllDrives=true&fields=id,modifiedTime',
+        {
+          method: 'PATCH',
+          headers: { 'Content-Type': 'application/json; charset=UTF-8' },
+          body: jsonText
+        }
+      );
+      if (resp.status === 403 || resp.status === 404) {
+        const err = await resp.json().catch(() => ({}));
+        throw new Error(
+          resp.status === 403
+            ? '저장 권한 없음(HTTP 403): drive.file 범위로는 이 앱이 생성한 관리 파일만 수정할 수 있습니다. (' + (err.error?.message || '권한 확인 필요') + ')'
+            : '관리 파일을 찾을 수 없습니다(HTTP 404).'
+        );
+      }
+      if (!resp.ok) {
+        const err = await resp.json().catch(() => ({}));
+        throw new Error('Drive 저장 실패 (HTTP ' + resp.status + '): ' + (err.error?.message || resp.statusText));
+      }
+      return await resp.json().catch(() => ({ id: recordsFileId }));
+    }
+
+    const boundary = 'gis_' + makeUuid();
+    const meta = { name: RECORDS_FILENAME, parents: [folderId], mimeType: 'application/json' };
+    const body =
+      '--' + boundary + '\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n' +
+      JSON.stringify(meta) +
+      '\r\n--' + boundary + '\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n' +
+      jsonText +
+      '\r\n--' + boundary + '--\r\n';
+    const resp = await driveFetch(
+      UPLOAD_API + '?uploadType=multipart&supportsAllDrives=true&fields=id,modifiedTime',
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'multipart/related; boundary=' + boundary },
+        body
+      }
+    );
+    if (!resp.ok) {
+      const err = await resp.json().catch(() => ({}));
+      throw new Error('관리 파일 생성 실패 (HTTP ' + resp.status + '): ' + (err.error?.message || resp.statusText));
+    }
+    const created = await resp.json().catch(() => ({}));
+    if (created.id) recordsFileId = created.id;
+    return created;
+  }
+
+  // Persists a patch via read-merge-write so concurrent PC/mobile edits never overwrite each other.
+  async function persistPatch(patchRaw, onStatus) {
+    const patch = normalizeRecordsDoc(patchRaw);
+    pendingPatch = mergeRecordsDocs(pendingPatch, patch);
+    recordsDoc = mergeRecordsDocs(recordsDoc, patch);
+    hasDirtyPending = true;
+    saveCachedDoc();
+    recompute();
+
+    if (!connected()) {
+      onStatus && onStatus('미연결: 변경 내용은 임시 보관되었습니다. 승인 후 다시 적용하세요.', 'warn');
+      pendingWriteAction = () => persistPatch(emptyRecordsDoc(), onStatus);
+      requestAuth(false, false);
+      return false;
+    }
+    if (!hasWriteScope()) {
+      onStatus && onStatus('저장 권한(drive.file) 추가 승인이 필요합니다. 승인 창을 확인하세요.', 'warn');
+      pendingWriteAction = () => persistPatch(emptyRecordsDoc(), onStatus);
+      requestAuth(false, true);
+      return false;
+    }
+    if (saving) {
+      onStatus && onStatus('이전 저장 작업 진행 중...', 'warn');
+      return false;
+    }
+
+    saving = true;
+    onStatus && onStatus('Drive에 저장 중...', '');
+    setStatus('gis-field-records.json 저장 중...');
+    if (ui) updatePanelHeader();
+
+    try {
+      const folderId = await resolveTargetFolder();
+      const remote = await fetchRemoteRecordsDoc(folderId);
+      const merged = mergeRecordsDocs(remote, pendingPatch);
+      await uploadRecordsDoc(folderId, merged);
+      recordsDoc = merged;
+      pendingPatch = emptyRecordsDoc();
+      hasDirtyPending = false;
+      saveCachedDoc();
+      recompute();
+      onStatus && onStatus('Drive 저장 완료 (' + isoToLocalDisplay(new Date().toISOString()) + ')', 'ok');
+      setStatus('저장 완료 · ' + RECORDS_FILENAME + ' 반영됨', 'ok');
+      return true;
+    } catch (err) {
+      const msg = err && err.message ? err.message : String(err);
+      onStatus && onStatus('저장 실패 (입력 내용 유지됨 · 재시도 가능): ' + msg, 'err');
+      setStatus('저장 실패: ' + msg, 'err');
+      return false;
+    } finally {
+      saving = false;
+      if (ui) updatePanelHeader();
+    }
+  }
+
   function buildDerivedPhoto(base) {
-    const ov = overrides[base.id] || {};
-    const cls = classifyPhoto(base, ov.category);
+    const meta = recordsDoc.photos[base.id] || null;
+    const category = meta ? normalizeCategory(meta.category) : '미분류';
+    const memo = meta ? (meta.memo || '') : '';
+    const override = meta && isValidPos(meta.overrideLocation) ? meta.overrideLocation : null;
+    const originalValid = isValidPos({ lat: base.origLat, lng: base.origLng });
+    const lat = override ? override.lat : (originalValid ? base.origLat : null);
+    const lng = override ? override.lng : (originalValid ? base.origLng : null);
     return {
       ...base,
-      category: cls.key,
-      categorySource: cls.source,
-      region: ov.region || '',
-      note: ov.note || '',
+      category,
+      memo,
+      overrideLocation: override,
+      lat,
+      lng,
+      updatedAt: meta ? meta.updatedAt : '',
       isDuplicate: false
     };
   }
 
   function recompute() {
     const list = [];
-    for (const base of photoMap.values()) {
-      list.push(buildDerivedPhoto(base));
-    }
+    for (const base of photoMap.values()) list.push(buildDerivedPhoto(base));
     const dups = detectDuplicates(list);
     for (const p of list) p.isDuplicate = dups.has(p.id);
     list.sort((a, b) => ((b.date || '') + ' ' + (b.time || '')).localeCompare((a.date || '') + ' ' + (a.time || '')));
     derivedPhotos = list;
     updateCountBadge();
-    refreshRegionOptions();
     renderLayer();
     if (ui && !ui.panel.hidden) {
       updatePanelHeader();
-      renderFilteredList();
-      if (activeGroup) {
-        const refreshed = currentGroups.find(g => g.photos.some(p => activeGroup.photos.some(ap => ap.id === p.id)));
-        if (refreshed) renderGroupDetail(refreshed);
-      }
+      if (viewMode === 'list') renderList();
     }
   }
 
@@ -777,7 +1092,6 @@
       ? { lat: Number(loc.latitude), lng: Number(loc.longitude), alt: loc.altitude != null ? Number(loc.altitude) : null }
       : null;
     const apiTime = parseDriveDateTime(imm.time);
-
     const unchanged = existing && existing.modifiedTime === f.modifiedTime && existing.size === Number(f.size || 0);
     const prevExif = unchanged ? existing.exifDone : false;
 
@@ -786,14 +1100,13 @@
       name: f.name || f.id,
       mimeType: f.mimeType || 'image/jpeg',
       size: Number(f.size || 0),
-      description: f.description || '',
       createdTime: f.createdTime || null,
       modifiedTime: f.modifiedTime || null,
       width: imm.width ? Number(imm.width) : null,
       height: imm.height ? Number(imm.height) : null,
       thumbnailLink: f.thumbnailLink || '',
-      lat: apiPos ? apiPos.lat : (unchanged ? existing.lat : null),
-      lng: apiPos ? apiPos.lng : (unchanged ? existing.lng : null),
+      origLat: apiPos ? apiPos.lat : (unchanged ? existing.origLat : null),
+      origLng: apiPos ? apiPos.lng : (unchanged ? existing.origLng : null),
       alt: apiPos ? apiPos.alt : (unchanged ? existing.alt : null),
       gpsSource: apiPos ? 'API' : (unchanged && existing.gpsSource === 'EXIF' ? 'EXIF' : '미확인'),
       date: apiTime ? apiTime.date : (unchanged ? existing.date : null),
@@ -816,22 +1129,27 @@
     await Promise.all(workers);
   }
 
-  async function syncFolder() {
-    if (!connected()) {
-      requestAuth(hasAuthHint() && !silentTried);
+  async function syncAll() {
+    if (!connected() || !hasReadScope()) {
+      requestAuth(hasAuthHint() && !silentTried, false);
       silentTried = true;
       return;
     }
     if (syncing) return;
-
     syncing = true;
     const myRun = ++syncAbort;
     if (ui) updatePanelHeader();
-    setStatus('Google Drive 사진 폴더 확인 중...');
+    setStatus('Google Drive 사진 폴더 및 관리 파일 조회 중...');
 
     try {
       const folderId = await resolveTargetFolder();
       if (myRun !== syncAbort) return;
+
+      // Load shared management JSON in parallel with listing photos.
+      const recordsPromise = fetchRemoteRecordsDoc(folderId).catch(err => {
+        setStatus('관리 파일 조회 경고: ' + (err?.message || '오류'), 'warn');
+        return null;
+      });
 
       const q = "'" + folderId.replace(/\\/g, '\\\\').replace(/'/g, "\\'") + "' in parents and trashed = false";
       const fetched = [];
@@ -839,63 +1157,57 @@
       let pageCount = 0;
       do {
         const params = new URLSearchParams({
-          q,
-          pageSize: '100',
-          orderBy: 'name',
+          q, pageSize: '100', orderBy: 'name',
           fields: LIST_FIELDS,
-          includeItemsFromAllDrives: 'true',
-          supportsAllDrives: 'true'
+          includeItemsFromAllDrives: 'true', supportsAllDrives: 'true'
         });
         if (pageToken) params.set('pageToken', pageToken);
         const resp = await driveFetch(API + '/files?' + params.toString());
         const json = await resp.json().catch(() => ({}));
-        if (!resp.ok) {
-          throw new Error('Drive ' + resp.status + ' · ' + (json.error?.message || resp.statusText));
-        }
+        if (!resp.ok) throw new Error('Drive ' + resp.status + ' · ' + (json.error?.message || resp.statusText));
         if (myRun !== syncAbort) return;
         for (const f of (json.files || [])) {
           if (isImageDriveFile(f)) fetched.push(f);
         }
         pageToken = json.nextPageToken || '';
         pageCount++;
-        setStatus('목록 조회 중... (' + fetched.length + '장)');
+        setStatus('사진 목록 조회 중... (' + fetched.length + '장)');
       } while (pageToken && pageCount < 50);
+
+      const remoteDoc = await recordsPromise;
+      if (myRun !== syncAbort) return;
+      if (remoteDoc) {
+        recordsDoc = hasDirtyPending ? mergeRecordsDocs(remoteDoc, pendingPatch) : remoteDoc;
+        saveCachedDoc();
+      }
 
       const prevIds = new Set(photoMap.keys());
       const nextIds = new Set();
       let added = 0;
-      let updated = 0;
       for (const f of fetched) {
         if (nextIds.has(f.id)) continue;
         nextIds.add(f.id);
         const existing = photoMap.get(f.id);
         if (!existing) added++;
-        else if (existing.modifiedTime !== f.modifiedTime || existing.size !== Number(f.size || 0)) updated++;
         photoMap.set(f.id, ingestDriveFile(f, existing));
       }
-      let removed = 0;
       for (const id of prevIds) {
-        if (!nextIds.has(id)) {
-          photoMap.delete(id);
-          removed++;
-        }
+        if (!nextIds.has(id)) photoMap.delete(id);
       }
 
       recompute();
 
-      // Selective EXIF fallback ONLY for JPEGs missing GPS or capture date from Drive API metadata.
+      // Selective EXIF fallback ONLY for JPEGs missing original GPS or capture date.
       const needExif = [];
       for (const p of photoMap.values()) {
         const isJpeg = /jpe?g/i.test(p.mimeType) || /\.jpe?g$/i.test(p.name);
-        if (isJpeg && !p.exifDone && (!isValidPos(p) || !p.date)) {
+        if (isJpeg && !p.exifDone && (!isValidPos({ lat: p.origLat, lng: p.origLng }) || !p.date)) {
           needExif.push(p);
         }
       }
-
       let exifFixed = 0;
       if (needExif.length > 0) {
         let done = 0;
-        setStatus('목록 ' + photoMap.size + '장 완료 · 누락 EXIF 보완 중 (0/' + needExif.length + ')...');
         await runPool(needExif, EXIF_CONCURRENCY, async item => {
           if (myRun !== syncAbort) return;
           try {
@@ -905,9 +1217,9 @@
               if (myRun !== syncAbort) return;
               const exif = parseExif(buf);
               let changed = false;
-              if (!isValidPos(item) && exif.gps && isValidPos(exif.gps)) {
-                item.lat = exif.gps.lat;
-                item.lng = exif.gps.lng;
+              if (!isValidPos({ lat: item.origLat, lng: item.origLng }) && exif.gps && isValidPos(exif.gps)) {
+                item.origLat = exif.gps.lat;
+                item.origLng = exif.gps.lng;
                 item.alt = exif.gps.alt != null ? exif.gps.alt : null;
                 item.gpsSource = 'EXIF';
                 changed = true;
@@ -933,18 +1245,15 @@
         if (myRun === syncAbort) recompute();
       }
 
-      const gpsCount = derivedPhotos.filter(isValidPos).length;
-      const noGps = derivedPhotos.length - gpsCount;
-      const noDate = derivedPhotos.filter(p => !p.date).length;
-      setStatus(
-        '동기화 완료 · 총 ' + derivedPhotos.length + '장 (신규 ' + added + ' · 변경 ' + updated + ' · 삭제 ' + removed + ') · GPS ' + gpsCount + '장' +
-        (noGps ? ' · GPS없음 ' + noGps + '장' : '') +
-        (noDate ? ' · 촬영일미확인 ' + noDate + '장' : '') +
-        (exifFixed ? ' · EXIF보완 ' + exifFixed + '장' : '')
-      );
+      const summary = '동기화 완료 · 사진 ' + derivedPhotos.length + '장' +
+        (added && prevIds.size > 0 ? ' (신규 ' + added + ')' : '') +
+        ' · 직접기록 ' + recordsDoc.manualRecords.length + '건' +
+        (exifFixed ? ' · EXIF보완 ' + exifFixed + '장' : '') +
+        (recordsFileId ? '' : ' · 관리파일 최초 저장 시 생성');
+      setStatus(summary, 'ok');
     } catch (err) {
       if (myRun === syncAbort) {
-        setStatus('동기화 실패: ' + (err && err.message ? err.message : String(err)));
+        setStatus('동기화 실패: ' + (err && err.message ? err.message : String(err)), 'err');
         openPanel();
       }
     } finally {
@@ -959,10 +1268,7 @@
     while (thumbActiveCount < THUMB_CONCURRENCY && thumbQueue.length > 0) {
       const task = thumbQueue.shift();
       thumbActiveCount++;
-      task().finally(() => {
-        thumbActiveCount--;
-        pumpThumbQueue();
-      });
+      task().finally(() => { thumbActiveCount--; pumpThumbQueue(); });
     }
   }
 
@@ -975,7 +1281,6 @@
       return Promise.resolve(url);
     }
     if (fullBlobCache.has(fileId)) return Promise.resolve(fullBlobCache.get(fileId));
-
     const key = (isThumb ? 't:' : 'f:') + fileId;
     if (thumbInFlight.has(key)) return thumbInFlight.get(key);
 
@@ -989,87 +1294,61 @@
           const objUrl = URL.createObjectURL(blob);
           cacheSet(cache, fileId, objUrl, isThumb ? MAX_THUMB_CACHE : MAX_FULL_CACHE);
           resolve(objUrl);
-        } catch (err) {
-          reject(err);
-        } finally {
-          thumbInFlight.delete(key);
-        }
+        } catch (err) { reject(err); }
+        finally { thumbInFlight.delete(key); }
       };
-      if (isThumb) {
-        thumbQueue.push(run);
-        pumpThumbQueue();
-      } else {
-        void run();
-      }
+      if (isThumb) { thumbQueue.push(run); pumpThumbQueue(); }
+      else void run();
     });
     thumbInFlight.set(key, promise);
     return promise;
   }
 
-  function attachLazyThumb(img, photo) {
+  function attachThumb(img, photo, eager) {
     img.alt = photo.name;
     img.decoding = 'async';
-    img.loading = 'lazy';
     img.referrerPolicy = 'no-referrer';
     if (fullBlobCache.has(photo.id)) { img.src = fullBlobCache.get(photo.id); return; }
     if (thumbBlobCache.has(photo.id)) { img.src = thumbBlobCache.get(photo.id); return; }
 
     let triedAuth = false;
-    const loadAuthThumb = () => {
+    const loadAuth = () => {
       if (triedAuth) return;
       triedAuth = true;
-      fetchBlobUrl(photo.id, true).then(u => {
-        if (img.isConnected) img.src = u;
-      }).catch(() => img.classList.add('gp-thumb-error'));
+      fetchBlobUrl(photo.id, true).then(u => { if (img.isConnected) img.src = u; })
+        .catch(() => img.classList.add('gp-thumb-error'));
     };
-    img.onerror = loadAuthThumb;
+    img.onerror = loadAuth;
 
     const trigger = () => {
       if (photo.thumbnailLink) img.src = photo.thumbnailLink;
-      else loadAuthThumb();
+      else loadAuth();
     };
-
-    if (typeof IntersectionObserver === 'function') {
-      if (!thumbObserver) {
-        thumbObserver = new IntersectionObserver(entries => {
-          for (const e of entries) {
-            if (!e.isIntersecting) continue;
-            const el = e.target;
-            thumbObserver.unobserve(el);
-            if (typeof el._gpLoad === 'function') {
-              const fn = el._gpLoad;
-              el._gpLoad = null;
-              fn();
-            }
+    if (eager || typeof IntersectionObserver !== 'function') { trigger(); return; }
+    if (!thumbObserver) {
+      thumbObserver = new IntersectionObserver(entries => {
+        for (const e of entries) {
+          if (!e.isIntersecting) continue;
+          const target = e.target;
+          thumbObserver.unobserve(target);
+          if (typeof target._gpLoad === 'function') {
+            const fn = target._gpLoad; target._gpLoad = null; fn();
           }
-        }, { rootMargin: '180px' });
-      }
-      img._gpLoad = trigger;
-      thumbObserver.observe(img);
-    } else {
-      trigger();
+        }
+      }, { rootMargin: '180px' });
     }
+    img._gpLoad = trigger;
+    thumbObserver.observe(img);
   }
 
-  // ---------------- Filtering, grouping & Leaflet map layer ----------------
-
-  function getCriteria() {
-    if (!ui) return { hideNoGps: false };
-    const map = root.HighwayApp?.map;
-    return {
-      query: ui.search.value,
-      dateFrom: ui.dateFrom.value,
-      dateTo: ui.dateTo.value,
-      category: ui.catFilter.value,
-      region: ui.regionFilter.value,
-      statusFilter: ui.statusFilter.value,
-      bounds: ui.viewportOnly.checked && map ? map.getBounds() : null,
-      near: coordFilter
-    };
-  }
+  // ---------------- Filtered datasets & Leaflet map layer ----------------
 
   function getFilteredPhotos() {
-    return filterPhotos(derivedPhotos, getCriteria());
+    return filterRecords(derivedPhotos, activeFilters, p => p.date);
+  }
+
+  function getFilteredManuals() {
+    return filterRecords(recordsDoc.manualRecords, activeFilters, r => isoToLocalDate(r.createdAt));
   }
 
   function ensureMapLayer() {
@@ -1080,22 +1359,8 @@
       if (photoLayer) photoLayer.remove();
       photoLayer = L.layerGroup().addTo(map);
       mapRef = map;
-      map.on('moveend zoomend', () => {
-        if (ui && ui.viewportOnly.checked && !ui.panel.hidden) {
-          renderFilteredList();
-          renderLayer();
-        }
-      });
     }
     return photoLayer;
-  }
-
-  function getGroupOptions() {
-    const val = ui ? ui.groupMode.value : String(DEFAULT_GROUP_METERS);
-    return {
-      maxDistanceMeters: Number(val),
-      sameDateOnly: ui ? ui.sameDateOnly.checked : true
-    };
   }
 
   function renderLayer() {
@@ -1103,76 +1368,87 @@
     const L = root.L;
     if (!layer || !L) return;
     layer.clearLayers();
-    const filtered = getFilteredPhotos();
-    currentGroups = groupPhotos(filtered, getGroupOptions());
+    const fPhotos = getFilteredPhotos();
+    const fManuals = getFilteredManuals();
+    currentGroups = groupPhotos(fPhotos);
     if (!layerVisible) return;
 
+    // 1. Photo GPS markers (circles; count badge when grouped by same date + 35m)
     for (const g of currentGroups) {
       const n = g.photos.length;
-      const cat = CATEGORIES[g.dominantCategory] || CATEGORIES.unclassified;
-      const bg = g.hasDuplicate ? '#b91c1c' : cat.color;
-      const label = n > 1 ? String(n) : (g.dominantCategory === 'unclassified' ? '📷' : cat.short);
-      const size = n > 1 ? (n >= 10 ? 34 : 30) : 26;
+      const color = categoryColor(g.dominantCategory);
+      const size = n > 1 ? (n >= 10 ? 34 : 30) : 24;
+      const label = n > 1 ? String(n) : '📷';
       const icon = L.divIcon({
-        className: 'gp-map-marker',
-        html: '<span style="display:grid;place-items:center;width:' + size + 'px;height:' + size + 'px;border-radius:9999px;border:2px solid #fff;background:' + bg + ';color:#fff;font-size:' + (n > 1 ? 12 : 11) + 'px;font-weight:700;box-shadow:0 2px 6px rgba(0,0,0,.55)">' + label + '</span>',
+        className: 'gp-photo-marker',
+        html: '<span style="display:grid;place-items:center;width:' + size + 'px;height:' + size + 'px;border-radius:9999px;border:2px solid #fff;background:' + color + ';color:#fff;font-size:' + (n > 1 ? 12 : 11) + 'px;font-weight:800;box-shadow:0 2px 6px rgba(0,0,0,.55)">' + label + '</span>',
         iconSize: [size, size],
         iconAnchor: [size / 2, size / 2]
       });
-      const title = [g.date || '촬영일 미확인', n + '장', cat.label, g.region].filter(Boolean).join(' · ');
-      const marker = L.marker([g.lat, g.lng], { icon, zIndexOffset: 500, title, keyboard: true });
-      marker.on('click', () => {
-        activeGroup = g;
-        openPanel();
-        renderGroupDetail(g);
+      const marker = L.marker([g.lat, g.lng], {
+        icon, zIndexOffset: 500, keyboard: true,
+        title: (g.date || '촬영일 미확인') + ' · 사진 ' + n + '장 · ' + g.dominantCategory
       });
+      marker.on('click', () => {
+        if (n === 1) openPhotoDetail(g.photos[0].id);
+        else openGroupDetail(g);
+      });
+      marker.addTo(layer);
+    }
+
+    // 2. Manual coordinate pins (distinct rotated diamond shape)
+    for (const rec of fManuals) {
+      const color = categoryColor(rec.category);
+      const icon = L.divIcon({
+        className: 'gp-manual-marker',
+        html: '<span style="display:grid;place-items:center;width:22px;height:22px;transform:rotate(45deg);border:2px solid #fff;border-radius:4px;background:' + color + ';box-shadow:0 2px 6px rgba(0,0,0,.6)"><span style="transform:rotate(-45deg);color:#fff;font-size:10px;font-weight:900">✦</span></span>',
+        iconSize: [22, 22],
+        iconAnchor: [11, 11]
+      });
+      const marker = L.marker([rec.lat, rec.lng], {
+        icon, zIndexOffset: 540, keyboard: true,
+        title: '직접기록 · ' + rec.category + (rec.memo ? ' · ' + rec.memo : '')
+      });
+      marker.on('click', () => openManualDetail(rec));
       marker.addTo(layer);
     }
   }
 
-  function fitFilteredBounds() {
+  // ---------------- Map coordinate picker ----------------
+
+  function cancelPickMode() {
+    if (cancelMapPick) {
+      const fn = cancelMapPick;
+      cancelMapPick = null;
+      fn();
+    }
+  }
+
+  function startMapPick(onPicked) {
     const map = root.HighwayApp?.map;
-    const L = root.L;
-    if (!map || !L) return;
-    const pts = getFilteredPhotos().filter(isValidPos).map(p => [p.lat, p.lng]);
-    if (!pts.length) return;
-    if (pts.length === 1) map.setView(pts[0], Math.max(map.getZoom(), 16));
-    else map.fitBounds(L.latLngBounds(pts).pad(0.15), { maxZoom: 17 });
+    if (!map) { setStatus('지도가 아직 준비되지 않았습니다.', 'warn'); return; }
+    cancelPickMode();
+    if (ui) ui.panel.hidden = true;
+    const banner = el('div', { className: 'gp-pick-bar' }, document.body);
+    el('span', { text: '지도에서 위치를 클릭하세요.' }, banner);
+    el('button', { type: 'button', className: 'gp-btn', text: '취소', onclick: () => finish(null) }, banner);
+
+    let done = false;
+    function clickHandler(e) { finish(e.latlng); }
+    function finish(latlng) {
+      if (done) return;
+      done = true;
+      cancelMapPick = null;
+      map.off('click', clickHandler);
+      banner.remove();
+      if (ui) ui.panel.hidden = false;
+      if (latlng && onPicked) onPicked(Number(latlng.lat.toFixed(7)), Number(latlng.lng.toFixed(7)));
+    }
+    map.on('click', clickHandler);
+    cancelMapPick = () => finish(null);
   }
 
-  // ---------------- Metadata JSON export / import (zero coords, zero tokens) ----------------
-
-  function exportOverridesJson() {
-    const payload = {
-      version: 2,
-      exportedAt: new Date().toISOString(),
-      overrides: sanitizeOverrides(overrides)
-    };
-    const blob = new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json' });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = 'highway-gis-photo-meta-' + new Date().toISOString().slice(0, 10) + '.json';
-    document.body.appendChild(a);
-    a.click();
-    a.remove();
-    setTimeout(() => URL.revokeObjectURL(url), 1000);
-    setStatus('분류·메모 JSON 내보내기 완료 (좌표·토큰 미포함)');
-  }
-
-  function importOverridesJson(file) {
-    if (!file) return;
-    file.text().then(txt => {
-      const parsed = JSON.parse(txt);
-      const incoming = parsed && parsed.overrides ? parsed.overrides : parsed;
-      overrides = mergeOverrides(overrides, incoming);
-      saveOverrides();
-      recompute();
-      setStatus('분류·메모 가져오기 완료 (' + Object.keys(overrides).length + '건 반영)');
-    }).catch(() => setStatus('분류·메모 JSON 파일을 읽을 수 없습니다.'));
-  }
-
-  // ---------------- UI construction (Right-side drawer + Lightbox) ----------------
+  // ---------------- UI helpers ----------------
 
   function el(tag, attrs, parent) {
     const node = document.createElement(tag);
@@ -1206,117 +1482,134 @@
         #gp-panel { left: 6px; right: 6px; top: 8px; bottom: 58px; width: auto; }
       }
       .gp-head {
-        display: flex; align-items: center; justify-content: space-between; gap: 8px;
+        display: flex; align-items: center; justify-content: space-between; gap: 6px;
         padding: 10px 12px; border-bottom: 1px solid #1e293b; background: #0b1220;
       }
       .gp-head h2 { margin: 0; font-size: 14px; font-weight: 800; color: #e2e8f0; }
       .gp-body { flex: 1; overflow: auto; padding: 10px 12px; display: grid; gap: 10px; align-content: start; }
       .gp-row { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
       .gp-grid2 { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; }
-      .gp-input, .gp-select {
+      .gp-field { display: grid; gap: 3px; }
+      .gp-label { font-size: 11px; color: #94a3b8; font-weight: 600; }
+      .gp-input, .gp-select, .gp-textarea {
         width: 100%; min-height: 36px; padding: 6px 8px; border-radius: 6px;
-        border: 1px solid #334155; background: #020617; color: #f1f5f9; font-size: 12px;
+        border: 1px solid #334155; background: #020617; color: #f1f5f9; font-size: 12.5px;
       }
+      .gp-textarea { min-height: 76px; resize: vertical; }
       .gp-btn {
         min-height: 34px; padding: 6px 10px; border-radius: 6px;
         border: 1px solid #475569; background: #1e293b; color: #f8fafc;
         font-size: 12px; cursor: pointer; white-space: nowrap;
       }
       .gp-btn:hover { background: #334155; }
-      .gp-btn.primary { background: #0369a1; border-color: #0284c7; font-weight: 600; }
-      .gp-btn.danger { background: #7f1d1d; border-color: #991b1b; }
+      .gp-btn.primary { background: #0369a1; border-color: #0284c7; font-weight: 700; }
+      .gp-btn.apply { background: #16a34a; border-color: #22c55e; font-weight: 700; width: 100%; min-height: 40px; font-size: 13px; }
+      .gp-btn.danger { background: #7f1d1d; border-color: #b91c1c; }
       .gp-btn:disabled { opacity: .45; cursor: not-allowed; }
       .gp-card {
         border: 1px solid #1e293b; border-radius: 8px; background: #111c2e;
-        padding: 9px; display: grid; gap: 6px;
+        padding: 10px; display: grid; gap: 8px;
       }
       .gp-badge {
-        display: inline-block; padding: 2px 6px; border-radius: 9999px;
+        display: inline-block; padding: 2px 7px; border-radius: 9999px;
         font-size: 10.5px; font-weight: 700; color: #fff;
       }
       .gp-meta { font-size: 11px; color: #94a3b8; overflow-wrap: anywhere; }
-      .gp-thumb-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(112px, 1fr)); gap: 6px; }
+      .gp-cat-grid { display: flex; flex-wrap: wrap; gap: 5px; }
+      .gp-cat-btn {
+        display: inline-flex; align-items: center; gap: 4px;
+        padding: 6px 9px; border-radius: 9999px; font-size: 11.5px; font-weight: 700;
+        border: 2px solid transparent; color: #fff; cursor: pointer; opacity: 0.78;
+        transition: transform .08s ease, opacity .1s ease, border-color .1s ease;
+      }
+      .gp-cat-btn:hover { opacity: 1; }
+      .gp-cat-btn.selected {
+        opacity: 1; border-color: #fff;
+        box-shadow: 0 0 0 2px rgba(255,255,255,.35);
+      }
+      .gp-preview-box {
+        width: 100%; background: #020617; border: 1px solid #334155;
+        border-radius: 8px; overflow: hidden; cursor: zoom-in;
+        display: grid; place-items: center; min-height: 160px; max-height: 280px;
+      }
+      .gp-preview-box img { width: 100%; max-height: 280px; object-fit: contain; display: block; }
+      .gp-thumb-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(96px, 1fr)); gap: 6px; }
       .gp-thumb-box {
-        border: 1px solid #334155; border-radius: 6px; overflow: hidden;
-        background: #020617; cursor: pointer; display: flex; flex-direction: column;
+        border: 2px solid #334155; border-radius: 6px; overflow: hidden;
+        background: #020617; cursor: pointer;
       }
-      .gp-thumb-box img { width: 100%; height: 92px; object-fit: cover; display: block; background: #0f172a; }
+      .gp-thumb-box.active { border-color: #38bdf8; }
+      .gp-thumb-box img { width: 100%; height: 74px; object-fit: cover; display: block; }
       .gp-thumb-box img.gp-thumb-error { opacity: .35; }
-      .gp-thumb-cap { padding: 4px 5px; font-size: 10px; color: #cbd5e1; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-      .gp-group-row {
+      .gp-thumb-cap { padding: 3px 4px; font-size: 10px; color: #cbd5e1; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+      .gp-list-row {
         display: grid; grid-template-columns: 1fr auto; gap: 6px; align-items: center;
-        padding: 7px 8px; border: 1px solid #1e293b; border-radius: 7px; background: #0b1220; cursor: pointer;
+        padding: 8px; border: 1px solid #1e293b; border-radius: 7px; background: #0b1220; cursor: pointer;
       }
-      .gp-group-row:hover { border-color: #38bdf8; }
+      .gp-list-row:hover { border-color: #38bdf8; }
+      .gp-pick-bar {
+        position: fixed; top: 64px; left: 50%; transform: translateX(-50%); z-index: 100220;
+        background: #0f172a; color: #fff; border: 2px solid #38bdf8; border-radius: 10px;
+        padding: 8px 12px; display: flex; align-items: center; gap: 10px; box-shadow: 0 8px 28px rgba(0,0,0,.6);
+      }
       #gp-lightbox {
         position: fixed; inset: 0; z-index: 100250; background: rgba(2,6,23,.95);
         display: flex; flex-direction: column; color: #f8fafc;
       }
-      .gp-lb-top {
-        display: flex; align-items: center; justify-content: space-between; gap: 8px;
-        padding: 10px 14px; border-bottom: 1px solid #1e293b; font-size: 12px;
+      .gp-lb-top, .gp-lb-bot {
+        display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px;
+        padding: 10px 14px; font-size: 12px;
       }
+      .gp-lb-top { border-bottom: 1px solid #1e293b; }
+      .gp-lb-bot { border-top: 1px solid #1e293b; }
       .gp-lb-stage {
         flex: 1; overflow: auto; display: grid; place-items: center; padding: 10px;
         touch-action: pan-x pan-y pinch-zoom; -webkit-overflow-scrolling: touch;
       }
-      .gp-lb-stage img {
-        max-width: 100%; max-height: 100%; object-fit: contain; cursor: zoom-in;
-      }
+      .gp-lb-stage img { max-width: 100%; max-height: 100%; object-fit: contain; cursor: zoom-in; }
       .gp-lb-stage img.zoomed { max-width: none; max-height: none; width: 180%; cursor: zoom-out; }
-      .gp-lb-bot {
-        display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px;
-        padding: 10px 14px; border-top: 1px solid #1e293b; font-size: 12px;
-      }
     `;
   }
 
-  function refreshRegionOptions() {
-    if (!ui) return;
-    const prev = ui.regionFilter.value;
-    const regions = new Set();
-    let hasEmpty = false;
-    for (const p of derivedPhotos) {
-      if (p.region) regions.add(p.region);
-      else hasEmpty = true;
+  function buildCategorySelector(initialKey, onChange) {
+    let selected = normalizeCategory(initialKey);
+    const wrap = el('div', { className: 'gp-cat-grid', role: 'radiogroup', 'aria-label': '분류 선택' });
+    const btns = [];
+    const render = () => {
+      for (const { item, btn } of btns) {
+        const isSel = item.key === selected;
+        btn.classList.toggle('selected', isSel);
+        btn.setAttribute('aria-checked', isSel ? 'true' : 'false');
+        btn.textContent = (isSel ? '✓ ' : '') + item.key;
+      }
+    };
+    for (const item of CATEGORY_LIST) {
+      const btn = el('button', {
+        type: 'button',
+        className: 'gp-cat-btn',
+        style: 'background:' + item.color,
+        role: 'radio',
+        onclick: () => {
+          selected = item.key;
+          render();
+          if (onChange) onChange(selected);
+        }
+      }, wrap);
+      btns.push({ item, btn });
     }
-    ui.regionFilter.replaceChildren();
-    el('option', { value: '', text: '전체 지역' }, ui.regionFilter);
-    for (const r of [...regions].sort()) el('option', { value: r, text: r }, ui.regionFilter);
-    if (hasEmpty) el('option', { value: '__none__', text: '지역 미지정' }, ui.regionFilter);
-    if ([...ui.regionFilter.options].some(o => o.value === prev)) ui.regionFilter.value = prev;
+    render();
+    return { el: wrap, getValue: () => selected };
   }
 
-  function updatePanelHeader() {
-    if (!ui) return;
-    const total = derivedPhotos.length;
-    const noGps = derivedPhotos.filter(p => !isValidPos(p)).length;
-    const dup = derivedPhotos.filter(p => p.isDuplicate).length;
-    const filtered = getFilteredPhotos();
-    ui.stats.textContent = '표시 ' + filtered.length + '장 (' + currentGroups.length + '그룹) / 전체 ' + total + '장' +
-      (noGps ? ' · GPS없음 ' + noGps + '장' : '') +
-      (dup ? ' · 중복의심 ' + dup + '장' : '');
-    const isConn = connected();
-    ui.btnAuth.hidden = isConn && !needsUserApproval;
-    ui.btnAuth.textContent = isConn ? '계정 변경' : 'Google 승인';
-    ui.btnSync.disabled = syncing || authPending || !isConn;
-    ui.btnDisconnect.hidden = !isConn;
-    ui.btnFit.disabled = filtered.filter(isValidPos).length === 0;
-  }
+  // ---------------- Lightbox ----------------
 
   function openLightbox(photos, index) {
     if (!photos.length) return;
     if (!ui) installPanel();
-    lightboxState = {
-      photos,
-      index: Math.max(0, Math.min(index, photos.length - 1)),
-      zoomed: false,
-      reqToken: 0
-    };
+    lightboxState = { photos, index: Math.max(0, Math.min(index, photos.length - 1)), zoomed: false, reqToken: 0 };
     ui.lightbox.hidden = false;
     renderLightbox();
   }
-
   function closeLightbox() {
     if (!ui) return;
     ui.lightbox.hidden = true;
@@ -1324,7 +1617,6 @@
     ui.lbImg.classList.remove('zoomed');
     lightboxState = null;
   }
-
   function renderLightbox() {
     if (!lightboxState || !ui) return;
     const p = lightboxState.photos[lightboxState.index];
@@ -1332,16 +1624,14 @@
     ui.lbTitle.textContent = (lightboxState.index + 1) + '/' + lightboxState.photos.length + ' · ' + p.name;
     ui.lbImg.classList.toggle('zoomed', lightboxState.zoomed);
     ui.lbMeta.textContent = [
-      p.date ? ('촬영: ' + p.date + (p.time ? ' ' + p.time : '') + ' [' + p.dateSource + ']') : '촬영일 미확인',
-      isValidPos(p) ? (p.lat.toFixed(6) + ', ' + p.lng.toFixed(6) + ' [' + p.gpsSource + ']') : 'GPS 없음',
-      CATEGORIES[p.category]?.label,
-      p.region,
+      p.date ? ('촬영: ' + p.date + (p.time ? ' ' + p.time : '')) : '촬영일 미확인',
+      isValidPos(p) ? (p.lat.toFixed(6) + ', ' + p.lng.toFixed(6)) : 'GPS 없음',
+      p.category,
       formatBytes(p.size)
     ].filter(Boolean).join(' · ');
     ui.lbPrev.disabled = lightboxState.index <= 0;
     ui.lbNext.disabled = lightboxState.index >= lightboxState.photos.length - 1;
     ui.lbStatus.textContent = '원본 불러오는 중...';
-
     fetchBlobUrl(p.id, false).then(url => {
       if (!lightboxState || lightboxState.reqToken !== myToken) return;
       ui.lbImg.src = url;
@@ -1352,278 +1642,517 @@
     });
   }
 
-  function renderGroupDetail(group) {
-    if (!ui) return;
-    ui.detail.replaceChildren();
-    if (!group) return;
-    const card = el('div', { className: 'gp-card' }, ui.detail);
-    const top = el('div', { className: 'gp-row', style: 'justify-content:space-between' }, card);
-    const cat = CATEGORIES[group.dominantCategory] || CATEGORIES.unclassified;
-    el('strong', { text: (group.date || '촬영일 미확인') + ' · ' + group.photos.length + '장 (' + cat.label + ')' }, top);
-    const closeBtn = el('button', { type: 'button', className: 'gp-btn', text: '목록으로', onclick: () => { activeGroup = null; ui.detail.replaceChildren(); } }, top);
-    closeBtn.style.minHeight = '30px';
+  // ---------------- Detail Views ----------------
 
-    el('div', {
-      className: 'gp-meta',
-      text: '좌표: ' + group.lat.toFixed(6) + ', ' + group.lng.toFixed(6) + (group.region ? ' · 지역: ' + group.region : '')
-    }, card);
-
-    const actions = el('div', { className: 'gp-row' }, card);
-    el('button', {
-      type: 'button', className: 'gp-btn', text: '지도 이동',
-      onclick: () => root.HighwayApp?.map?.setView([group.lat, group.lng], Math.max(root.HighwayApp.map.getZoom(), 17))
-    }, actions);
-
-    // Group batch category override
-    const batchSel = el('select', { className: 'gp-select', style: 'width:auto;min-width:128px', 'aria-label': '그룹 일괄 분류' }, actions);
-    el('option', { value: '', text: '그룹 일괄 분류...' }, batchSel);
-    for (const [k, v] of Object.entries(CATEGORIES)) el('option', { value: k, text: v.label }, batchSel);
-    batchSel.onchange = () => {
-      if (!batchSel.value) return;
-      for (const p of group.photos) setOverride(p.id, { category: batchSel.value });
-      batchSel.value = '';
-      recompute();
-    };
-
-    // Group batch region override
-    const batchRegion = el('input', { type: 'text', className: 'gp-input', style: 'width:120px', placeholder: '일괄 지역 입력' }, actions);
-    el('button', {
-      type: 'button', className: 'gp-btn', text: '지역 적용',
-      onclick: () => {
-        const val = batchRegion.value.trim();
-        for (const p of group.photos) setOverride(p.id, { region: val });
-        batchRegion.value = '';
-        recompute();
-      }
-    }, actions);
-
-    const grid = el('div', { className: 'gp-thumb-grid' }, card);
-    group.photos.forEach((p, idx) => {
-      const box = el('div', { className: 'gp-thumb-box', onclick: () => openLightbox(group.photos, idx) }, grid);
-      const img = el('img', {}, box);
-      attachLazyThumb(img, p);
-      el('div', { className: 'gp-thumb-cap', text: (p.time || p.name) + (p.isDuplicate ? ' [중복의심]' : '') }, box);
-    });
-
-    for (const p of group.photos) {
-      const row = el('div', { className: 'gp-card', style: 'background:#0b1220;padding:8px' }, card);
-      const head = el('div', { className: 'gp-row', style: 'justify-content:space-between' }, row);
-      el('strong', { text: p.name, style: 'font-size:12px;overflow-wrap:anywhere' }, head);
-      el('span', {
-        className: 'gp-badge',
-        style: 'background:' + (CATEGORIES[p.category]?.color || '#64748b'),
-        text: (CATEGORIES[p.category]?.label || '미분류') + (p.categorySource === 'manual' ? ' (수동)' : '')
-      }, head);
-      if (p.isDuplicate) el('span', { className: 'gp-badge', style: 'background:#b91c1c', text: '중복 의심' }, head);
-
-      el('div', {
-        className: 'gp-meta',
-        text: (p.date ? '촬영: ' + p.date + (p.time ? ' ' + p.time : '') + ' [' + p.dateSource + ']' : '촬영일 미확인') +
-          ' · ' + formatBytes(p.size) +
-          (p.width && p.height ? ' · ' + p.width + '×' + p.height : '') +
-          ' · GPS: ' + p.lat.toFixed(6) + ', ' + p.lng.toFixed(6) + ' [' + p.gpsSource + ']'
-      }, row);
-
-      const editGrid = el('div', { className: 'gp-grid2' }, row);
-      const catSel = el('select', { className: 'gp-select', 'aria-label': '사진 분류' }, editGrid);
-      for (const [k, v] of Object.entries(CATEGORIES)) el('option', { value: k, text: v.label }, catSel);
-      catSel.value = p.category;
-      catSel.onchange = () => { setOverride(p.id, { category: catSel.value }); recompute(); };
-
-      const regionInput = el('input', { type: 'text', className: 'gp-input', placeholder: '지역 (예: 동서울·하남)', value: p.region || '', 'aria-label': '사진 지역' }, editGrid);
-      regionInput.onchange = () => { setOverride(p.id, { region: regionInput.value.trim() }); recompute(); };
-
-      const noteInput = el('input', { type: 'text', className: 'gp-input', placeholder: '현장 메모', value: p.note || '', 'aria-label': '사진 메모' }, row);
-      noteInput.onchange = () => setOverride(p.id, { note: noteInput.value.trim() });
-
-      el('div', { className: 'gp-row' }, row).appendChild(
-        el('button', { type: 'button', className: 'gp-btn primary', text: '원본 확대 보기', onclick: () => openLightbox(group.photos, group.photos.indexOf(p)) })
-      );
-    }
-    card.scrollIntoView({ block: 'nearest' });
+  function openPhotoDetail(photoId) {
+    installPanel();
+    ui.panel.hidden = false;
+    activePhotoId = photoId;
+    activeGroup = null;
+    viewMode = 'photo';
+    updatePanelHeader();
+    renderPhotoEditorCard(derivedPhotos.find(p => p.id === photoId), null);
   }
 
-  function renderFilteredList() {
-    if (!ui) return;
-    ui.list.replaceChildren();
-    const filtered = getFilteredPhotos();
-    const noGpsPhotos = filtered.filter(p => !isValidPos(p));
+  function openGroupDetail(group) {
+    installPanel();
+    ui.panel.hidden = false;
+    activeGroup = group;
+    activePhotoId = group.photos[0]?.id || null;
+    viewMode = 'group';
+    updatePanelHeader();
+    renderGroupView(group);
+  }
 
-    if (!filtered.length) {
+  function openManualDetail(existing) {
+    installPanel();
+    ui.panel.hidden = false;
+    activeGroup = null;
+    activePhotoId = null;
+    const isNew = !existing;
+    const center = root.HighwayApp?.map?.getCenter();
+    activeManualDraft = existing
+      ? { ...existing, isNew: false }
+      : {
+          id: makeUuid(),
+          category: '미분류',
+          lat: center ? Number(center.lat.toFixed(7)) : '',
+          lng: center ? Number(center.lng.toFixed(7)) : '',
+          memo: '',
+          createdAt: new Date().toISOString(),
+          updatedAt: new Date().toISOString(),
+          isNew: true
+        };
+    viewMode = 'manual-edit';
+    updatePanelHeader();
+    renderManualEditorCard(activeManualDraft);
+  }
+
+  function showListView() {
+    viewMode = 'list';
+    activeGroup = null;
+    activePhotoId = null;
+    activeManualDraft = null;
+    if (ui) {
+      ui.detail.replaceChildren();
+      ui.searchSection.hidden = false;
+      ui.list.hidden = false;
+      renderList();
+      updatePanelHeader();
+    }
+  }
+
+  // Renders individual photo detail in the EXACT requested order:
+  // 1) Preview/Zoom, 2) Filename, 3) Capture time, 4) Lat input, 5) Lng input, 6) Category color buttons, 7) Memo, 8) Apply button
+  function renderPhotoEditorCard(photo, groupPhotosList) {
+    if (!ui || !photo) return;
+    ui.searchSection.hidden = true;
+    ui.list.hidden = true;
+    if (!groupPhotosList) ui.detail.replaceChildren();
+
+    const card = el('div', { className: 'gp-card' }, ui.detail);
+    const navRow = el('div', { className: 'gp-row', style: 'justify-content:space-between' }, card);
+    el('strong', { text: '사진 상세정보', style: 'font-size:13px' }, navRow);
+    el('button', { type: 'button', className: 'gp-btn', text: '← 목록', onclick: showListView }, navRow);
+
+    // 1. 사진 미리보기 및 원본 확대
+    const listForLb = groupPhotosList || [photo];
+    const lbIdx = Math.max(0, listForLb.findIndex(x => x.id === photo.id));
+    const previewWrap = el('div', { className: 'gp-preview-box', title: '클릭하여 원본 확대', onclick: () => openLightbox(listForLb, lbIdx) }, card);
+    const img = el('img', {}, previewWrap);
+    attachThumb(img, photo, true);
+    const zoomRow = el('div', { className: 'gp-row', style: 'justify-content:space-between' }, card);
+    el('span', { className: 'gp-meta', text: '미리보기 클릭 시 원본 확대 (' + formatBytes(photo.size) + (photo.width && photo.height ? ', ' + photo.width + '×' + photo.height : '') + ')' }, zoomRow);
+    el('button', { type: 'button', className: 'gp-btn', text: '원본 확대', onclick: () => openLightbox(listForLb, lbIdx) }, zoomRow);
+
+    // 2. 파일명
+    const nameField = el('div', { className: 'gp-field' }, card);
+    el('span', { className: 'gp-label', text: '파일명' }, nameField);
+    el('div', { text: photo.name, style: 'font-weight:700;overflow-wrap:anywhere' }, nameField);
+
+    // 3. 실제 촬영일시
+    const dateField = el('div', { className: 'gp-field' }, card);
+    el('span', { className: 'gp-label', text: '실제 촬영일시' }, dateField);
+    el('div', {
+      text: photo.date ? (photo.date + (photo.time ? ' ' + photo.time : '') + (photo.offset ? ' ' + photo.offset : '') + ' [' + photo.dateSource + ']') : '촬영일시 미확인'
+    }, dateField);
+
+    // 4. 위도 입력칸 & 5. 경도 입력칸
+    const latField = el('div', { className: 'gp-field' }, card);
+    el('label', { className: 'gp-label', for: 'gp-ed-lat', text: '위도 (표시 좌표)' }, latField);
+    const latInput = el('input', {
+      id: 'gp-ed-lat', type: 'text', inputmode: 'decimal', className: 'gp-input',
+      value: photo.lat != null ? String(photo.lat) : ''
+    }, latField);
+
+    const lngField = el('div', { className: 'gp-field' }, card);
+    el('label', { className: 'gp-label', for: 'gp-ed-lng', text: '경도 (표시 좌표)' }, lngField);
+    const lngInput = el('input', {
+      id: 'gp-ed-lng', type: 'text', inputmode: 'decimal', className: 'gp-input',
+      value: photo.lng != null ? String(photo.lng) : ''
+    }, lngField);
+
+    const hasOrig = isValidPos({ lat: photo.origLat, lng: photo.origLng });
+    const coordHelp = el('div', { className: 'gp-row', style: 'justify-content:space-between' }, card);
+    el('span', {
+      className: 'gp-meta',
+      text: hasOrig
+        ? ('원본 EXIF/API 좌표: ' + photo.origLat.toFixed(6) + ', ' + photo.origLng.toFixed(6) + (photo.overrideLocation ? ' (수정됨)' : ''))
+        : '원본 GPS 좌표 없음 (직접 입력 가능)'
+    }, coordHelp);
+    el('button', {
+      type: 'button', className: 'gp-btn', text: '지도에서 선택',
+      onclick: () => startMapPick((lat, lng) => { latInput.value = String(lat); lngInput.value = String(lng); })
+    }, coordHelp);
+    if (hasOrig && photo.overrideLocation) {
+      el('button', {
+        type: 'button', className: 'gp-btn', text: '원본 복원',
+        onclick: () => { latInput.value = String(photo.origLat); lngInput.value = String(photo.origLng); }
+      }, coordHelp);
+    }
+
+    // 6. 색상별 분류 선택 버튼 (click stages draft only; saved on Apply)
+    const catField = el('div', { className: 'gp-field' }, card);
+    el('span', { className: 'gp-label', text: '분류 선택 (적용 버튼 클릭 시 저장)' }, catField);
+    const catSelector = buildCategorySelector(photo.category);
+    catField.appendChild(catSelector.el);
+
+    // 7. 메모 입력칸
+    const memoField = el('div', { className: 'gp-field' }, card);
+    el('label', { className: 'gp-label', for: 'gp-ed-memo', text: '메모' }, memoField);
+    const memoInput = el('textarea', {
+      id: 'gp-ed-memo', className: 'gp-textarea', placeholder: '현장 확인 내용 입력'
+    }, memoField);
+    memoInput.value = photo.memo || '';
+
+    // 8. 적용 버튼 + save status
+    const saveStatus = el('div', { className: 'gp-meta', role: 'status', text: '' }, card);
+    const applyBtn = el('button', { type: 'button', className: 'gp-btn apply', text: '적용' }, card);
+    applyBtn.onclick = async () => {
+      const latTrim = latInput.value.trim();
+      const lngTrim = lngInput.value.trim();
+      let overrideLocation = null;
+
+      if (latTrim || lngTrim) {
+        const parsed = parseCoordInput(latTrim, lngTrim);
+        if (!parsed.ok) {
+          saveStatus.textContent = parsed.error;
+          saveStatus.style.color = '#f87171';
+          return;
+        }
+        if (hasOrig && Math.abs(parsed.lat - photo.origLat) < 1e-7 && Math.abs(parsed.lng - photo.origLng) < 1e-7) {
+          overrideLocation = null;
+        } else {
+          overrideLocation = { lat: parsed.lat, lng: parsed.lng };
+        }
+      }
+
+      const patch = emptyRecordsDoc();
+      patch.photos[photo.id] = {
+        category: catSelector.getValue(),
+        memo: memoInput.value.trim(),
+        overrideLocation,
+        updatedAt: new Date().toISOString()
+      };
+
+      applyBtn.disabled = true;
+      const ok = await persistPatch(patch, (msg, tone) => {
+        saveStatus.textContent = msg;
+        saveStatus.style.color = tone === 'ok' ? '#4ade80' : (tone === 'err' ? '#f87171' : '#fbbf24');
+      });
+      applyBtn.disabled = false;
+      if (ok && overrideLocation && root.HighwayApp?.map) {
+        root.HighwayApp.map.panTo([overrideLocation.lat, overrideLocation.lng]);
+      }
+    };
+  }
+
+  function renderGroupView(group) {
+    if (!ui || !group) return;
+    ui.searchSection.hidden = true;
+    ui.list.hidden = true;
+    ui.detail.replaceChildren();
+
+    const stripCard = el('div', { className: 'gp-card' }, ui.detail);
+    const top = el('div', { className: 'gp-row', style: 'justify-content:space-between' }, stripCard);
+    el('strong', { text: (group.date || '촬영일 미확인') + ' · 그룹 사진 ' + group.photos.length + '장' }, top);
+    el('button', { type: 'button', className: 'gp-btn', text: '← 목록', onclick: showListView }, top);
+
+    const grid = el('div', { className: 'gp-thumb-grid' }, stripCard);
+    for (const p of group.photos) {
+      const latest = derivedPhotos.find(x => x.id === p.id) || p;
+      const box = el('div', {
+        className: 'gp-thumb-box' + (latest.id === activePhotoId ? ' active' : ''),
+        style: 'border-top: 4px solid ' + categoryColor(latest.category),
+        onclick: () => {
+          activePhotoId = latest.id;
+          renderGroupView({ ...group, photos: group.photos.map(x => derivedPhotos.find(y => y.id === x.id) || x) });
+        }
+      }, grid);
+      const img = el('img', {}, box);
+      attachThumb(img, latest, true);
+      el('div', { className: 'gp-thumb-cap', text: latest.time || latest.name }, box);
+    }
+
+    const active = derivedPhotos.find(x => x.id === activePhotoId) || group.photos[0];
+    if (active) renderPhotoEditorCard(active, group.photos.map(x => derivedPhotos.find(y => y.id === x.id) || x));
+  }
+
+  function renderManualEditorCard(draft) {
+    if (!ui || !draft) return;
+    ui.searchSection.hidden = true;
+    ui.list.hidden = true;
+    ui.detail.replaceChildren();
+
+    const card = el('div', { className: 'gp-card' }, ui.detail);
+    const top = el('div', { className: 'gp-row', style: 'justify-content:space-between' }, card);
+    el('strong', { text: draft.isNew ? '좌표 직접 등록' : '직접 등록 기록 수정' }, top);
+    el('button', { type: 'button', className: 'gp-btn', text: '← 목록', onclick: showListView }, top);
+
+    if (!draft.isNew) {
       el('div', {
         className: 'gp-meta',
-        text: derivedPhotos.length ? '필터 조건에 맞는 사진이 없습니다.' : (connected() ? '동기화 버튼으로 사진을 불러오세요.' : '현장사진 레이어 체크 또는 [Google 승인] 후 사진이 표시됩니다.')
+        text: '등록: ' + isoToLocalDisplay(draft.createdAt) + ' · 수정: ' + isoToLocalDisplay(draft.updatedAt)
+      }, card);
+    }
+
+    const latField = el('div', { className: 'gp-field' }, card);
+    el('label', { className: 'gp-label', for: 'gp-man-lat', text: '위도' }, latField);
+    const latInput = el('input', {
+      id: 'gp-man-lat', type: 'text', inputmode: 'decimal', className: 'gp-input',
+      placeholder: '예: 37.470000', value: draft.lat !== '' ? String(draft.lat) : ''
+    }, latField);
+
+    const lngField = el('div', { className: 'gp-field' }, card);
+    el('label', { className: 'gp-label', for: 'gp-man-lng', text: '경도' }, lngField);
+    const lngInput = el('input', {
+      id: 'gp-man-lng', type: 'text', inputmode: 'decimal', className: 'gp-input',
+      placeholder: '예: 127.120000', value: draft.lng !== '' ? String(draft.lng) : ''
+    }, lngField);
+
+    const pickRow = el('div', { className: 'gp-row' }, card);
+    el('button', {
+      type: 'button', className: 'gp-btn', text: '📍 지도에서 위치 선택',
+      onclick: () => {
+        draft.lat = latInput.value;
+        draft.lng = lngInput.value;
+        startMapPick((lat, lng) => {
+          draft.lat = lat; draft.lng = lng;
+          latInput.value = String(lat);
+          lngInput.value = String(lng);
+        });
+      }
+    }, pickRow);
+
+    const catField = el('div', { className: 'gp-field' }, card);
+    el('span', { className: 'gp-label', text: '분류 선택' }, catField);
+    const catSelector = buildCategorySelector(draft.category);
+    catField.appendChild(catSelector.el);
+
+    const memoField = el('div', { className: 'gp-field' }, card);
+    el('label', { className: 'gp-label', for: 'gp-man-memo', text: '메모' }, memoField);
+    const memoInput = el('textarea', {
+      id: 'gp-man-memo', className: 'gp-textarea', placeholder: '현장 기록 내용 입력'
+    }, memoField);
+    memoInput.value = draft.memo || '';
+
+    const saveStatus = el('div', { className: 'gp-meta', role: 'status', text: '' }, card);
+    const applyBtn = el('button', { type: 'button', className: 'gp-btn apply', text: '적용' }, card);
+    applyBtn.onclick = async () => {
+      const parsed = parseCoordInput(latInput.value, lngInput.value);
+      if (!parsed.ok) {
+        saveStatus.textContent = parsed.error;
+        saveStatus.style.color = '#f87171';
+        return;
+      }
+      const now = new Date().toISOString();
+      const record = {
+        id: draft.id,
+        category: catSelector.getValue(),
+        lat: parsed.lat,
+        lng: parsed.lng,
+        memo: memoInput.value.trim(),
+        createdAt: draft.createdAt || now,
+        updatedAt: now
+      };
+      const patch = emptyRecordsDoc();
+      patch.manualRecords = [record];
+
+      applyBtn.disabled = true;
+      const ok = await persistPatch(patch, (msg, tone) => {
+        saveStatus.textContent = msg;
+        saveStatus.style.color = tone === 'ok' ? '#4ade80' : (tone === 'err' ? '#f87171' : '#fbbf24');
+      });
+      applyBtn.disabled = false;
+      if (ok) {
+        draft.isNew = false;
+        draft.createdAt = record.createdAt;
+        draft.updatedAt = record.updatedAt;
+        if (root.HighwayApp?.map) root.HighwayApp.map.panTo([record.lat, record.lng]);
+      }
+    };
+
+    if (!draft.isNew) {
+      el('button', {
+        type: 'button', className: 'gp-btn danger', text: '이 기록 삭제',
+        onclick: async () => {
+          if (!root.confirm('직접 등록한 좌표 기록을 삭제할까요?')) return;
+          const patch = emptyRecordsDoc();
+          patch.deletedManualIds[draft.id] = new Date().toISOString();
+          const ok = await persistPatch(patch, (msg, tone) => {
+            saveStatus.textContent = msg;
+            saveStatus.style.color = tone === 'ok' ? '#4ade80' : (tone === 'err' ? '#f87171' : '#fbbf24');
+          });
+          if (ok) showListView();
+        }
+      }, card);
+    }
+  }
+
+  // ---------------- List View ----------------
+
+  function renderList() {
+    if (!ui) return;
+    ui.list.replaceChildren();
+    const fPhotos = getFilteredPhotos();
+    const fManuals = getFilteredManuals();
+
+    // Legacy localStorage migration banner (shown only if old unmigrated records exist)
+    if (legacyMigrationData) {
+      const count = Object.keys(legacyMigrationData).length;
+      const mig = el('div', { className: 'gp-card', style: 'border-color:#f59e0b' }, ui.list);
+      el('div', { className: 'gp-meta', style: 'color:#fde68a', text: '기존 브라우저에 저장된 분류·메모 ' + count + '건이 있습니다. Drive 공통 파일로 이전할 수 있습니다.' }, mig);
+      const row = el('div', { className: 'gp-row' }, mig);
+      el('button', {
+        type: 'button', className: 'gp-btn primary', text: 'Drive로 이전',
+        onclick: async () => {
+          const patch = emptyRecordsDoc();
+          patch.photos = legacyMigrationData;
+          const ok = await persistPatch(patch);
+          if (ok) { clearLegacyMigration(); renderList(); }
+        }
+      }, row);
+      el('button', {
+        type: 'button', className: 'gp-btn', text: '무시',
+        onclick: () => { clearLegacyMigration(); renderList(); }
+      }, row);
+    }
+
+    if (!fPhotos.length && !fManuals.length) {
+      el('div', {
+        className: 'gp-meta',
+        text: (derivedPhotos.length || recordsDoc.manualRecords.length)
+          ? '검색 조건에 맞는 기록이 없습니다.'
+          : (connected() ? '표시할 현장 기록이 없습니다.' : '현장사진 레이어 체크 또는 [Google 승인] 후 조회됩니다.')
       }, ui.list);
       return;
     }
 
-    const showGroups = currentGroups.slice(0, listLimit);
-    for (const g of showGroups) {
-      const cat = CATEGORIES[g.dominantCategory] || CATEGORIES.unclassified;
-      const row = el('div', {
-        className: 'gp-group-row',
-        onclick: () => {
-          activeGroup = g;
-          root.HighwayApp?.map?.setView([g.lat, g.lng], Math.max(root.HighwayApp.map.getZoom(), 16));
-          renderGroupDetail(g);
+    // Manual coordinate records section
+    if (fManuals.length) {
+      el('div', { className: 'gp-label', text: '직접 등록 기록 (' + fManuals.length + '건)' }, ui.list);
+      for (const rec of fManuals) {
+        const row = el('div', {
+          className: 'gp-list-row',
+          onclick: () => {
+            root.HighwayApp?.map?.setView([rec.lat, rec.lng], Math.max(root.HighwayApp.map.getZoom(), 16));
+            openManualDetail(rec);
+          }
+        }, ui.list);
+        const left = el('div', {}, row);
+        el('div', { text: '✦ ' + (isoToLocalDate(rec.createdAt) || '') + ' · ' + (rec.memo || '메모 없음'), style: 'font-weight:700;font-size:12px' }, left);
+        el('div', { className: 'gp-meta', text: rec.lat.toFixed(5) + ', ' + rec.lng.toFixed(5) }, left);
+        el('span', { className: 'gp-badge', style: 'background:' + categoryColor(rec.category), text: rec.category }, row);
+      }
+    }
+
+    // Photo groups section
+    if (fPhotos.length) {
+      el('div', { className: 'gp-label', style: 'margin-top:4px', text: '사진 기록 (' + fPhotos.length + '장 · ' + currentGroups.length + '그룹)' }, ui.list);
+      for (const g of currentGroups.slice(0, listLimit)) {
+        const row = el('div', {
+          className: 'gp-list-row',
+          onclick: () => {
+            root.HighwayApp?.map?.setView([g.lat, g.lng], Math.max(root.HighwayApp.map.getZoom(), 16));
+            if (g.photos.length === 1) openPhotoDetail(g.photos[0].id);
+            else openGroupDetail(g);
+          }
+        }, ui.list);
+        const left = el('div', {}, row);
+        el('div', { text: '📷 ' + (g.date || '촬영일 미확인') + ' · ' + g.photos.length + '장', style: 'font-weight:700;font-size:12px' }, left);
+        const firstMemo = g.photos.find(x => x.memo)?.memo || '';
+        el('div', {
+          className: 'gp-meta',
+          text: [firstMemo || (g.lat.toFixed(5) + ', ' + g.lng.toFixed(5)), g.hasDuplicate ? '중복 의심' : ''].filter(Boolean).join(' · ')
+        }, left);
+        el('span', { className: 'gp-badge', style: 'background:' + categoryColor(g.dominantCategory), text: g.dominantCategory }, row);
+      }
+      if (currentGroups.length > listLimit) {
+        el('button', {
+          type: 'button', className: 'gp-btn', text: '더 보기 (' + (currentGroups.length - listLimit) + '개 그룹)',
+          onclick: () => { listLimit += 80; renderList(); }
+        }, ui.list);
+      }
+
+      const noGps = fPhotos.filter(p => !isValidPos(p));
+      if (noGps.length) {
+        el('div', { className: 'gp-label', style: 'margin-top:4px', text: 'GPS 없는 사진 (' + noGps.length + '장 — 클릭하여 좌표 입력)' }, ui.list);
+        for (const p of noGps.slice(0, 30)) {
+          const row = el('div', { className: 'gp-list-row', onclick: () => openPhotoDetail(p.id) }, ui.list);
+          const left = el('div', {}, row);
+          el('div', { text: p.name, style: 'font-weight:600;font-size:12px;overflow-wrap:anywhere' }, left);
+          el('div', { className: 'gp-meta', text: p.date || '촬영일 미확인' }, left);
+          el('span', { className: 'gp-badge', style: 'background:' + categoryColor(p.category), text: p.category }, row);
         }
-      }, ui.list);
-      const left = el('div', {}, row);
-      el('div', { text: (g.date || '촬영일 미확인') + ' · ' + g.photos.length + '장' + (g.region ? ' · ' + g.region : ''), style: 'font-weight:600;font-size:12px' }, left);
-      el('div', {
-        className: 'gp-meta',
-        text: [g.lat.toFixed(5) + ', ' + g.lng.toFixed(5), g.hasDuplicate ? '중복 의심 포함' : ''].filter(Boolean).join(' · ')
-      }, left);
-      el('span', { className: 'gp-badge', style: 'background:' + cat.color, text: cat.label }, row);
+      }
     }
+  }
 
-    if (currentGroups.length > listLimit) {
-      el('button', {
-        type: 'button', className: 'gp-btn', text: '더 보기 (' + (currentGroups.length - listLimit) + '개 그룹)',
-        onclick: () => { listLimit += 80; renderFilteredList(); }
-      }, ui.list);
-    }
-
-    if (noGpsPhotos.length) {
-      const card = el('div', { className: 'gp-card', style: 'margin-top:6px' }, ui.list);
-      el('strong', { text: 'GPS 없음 (' + noGpsPhotos.length + '장 — 지도 미표시)' }, card);
-      const grid = el('div', { className: 'gp-thumb-grid' }, card);
-      noGpsPhotos.slice(0, 24).forEach((p, idx) => {
-        const box = el('div', { className: 'gp-thumb-box', onclick: () => openLightbox(noGpsPhotos, idx) }, grid);
-        const img = el('img', {}, box);
-        attachLazyThumb(img, p);
-        el('div', { className: 'gp-thumb-cap', text: p.name }, box);
-      });
-    }
+  function updatePanelHeader() {
+    if (!ui) return;
+    const isConn = connected();
+    const needWrite = isConn && !hasWriteScope();
+    ui.btnAuth.hidden = isConn && !needsUserApproval && !needWrite;
+    ui.btnAuth.textContent = needWrite ? '저장 권한 승인' : (isConn ? '계정 변경' : 'Google 승인');
+    ui.btnSync.disabled = syncing || authPending || !isConn;
+    ui.btnAdd.disabled = saving;
+    ui.btnDisconnect.hidden = !isConn;
+    ui.stats.textContent = '사진 ' + getFilteredPhotos().length + '장 · 직접기록 ' + getFilteredManuals().length + '건' +
+      (hasDirtyPending ? ' · 미저장 변경 있음' : '');
   }
 
   function installPanel() {
     if (ui) return;
     injectStyles();
-    const panel = el('aside', { id: 'gp-panel', hidden: true, 'aria-label': '현장사진 관리 및 필터' }, document.body);
+    const panel = el('aside', { id: 'gp-panel', hidden: true, 'aria-label': '현장사진 및 좌표 기록' }, document.body);
     const head = el('div', { className: 'gp-head' }, panel);
-    el('h2', { text: '현장사진 관리' }, head);
-    el('button', { type: 'button', className: 'gp-btn', text: '닫기', onclick: () => { panel.hidden = true; } }, head);
+    el('h2', { text: '현장사진 · 좌표 기록' }, head);
+    el('button', { type: 'button', className: 'gp-btn', text: '닫기', onclick: () => { cancelPickMode(); panel.hidden = true; } }, head);
 
     const body = el('div', { className: 'gp-body' }, panel);
     const status = el('div', { className: 'gp-meta', role: 'status', text: lastStatusMsg }, body);
 
     const topBar = el('div', { className: 'gp-row' }, body);
-    const btnAuth = el('button', { type: 'button', className: 'gp-btn primary', text: 'Google 승인', onclick: () => requestAuth(false) }, topBar);
-    const btnSync = el('button', { type: 'button', className: 'gp-btn primary', text: '신규 동기화', onclick: () => void syncFolder() }, topBar);
-    const btnFit = el('button', { type: 'button', className: 'gp-btn', text: '지도 맞추기', onclick: fitFilteredBounds }, topBar);
+    const btnAdd = el('button', { type: 'button', className: 'gp-btn primary', text: '+ 기록 추가', onclick: () => openManualDetail(null) }, topBar);
+    const btnSync = el('button', { type: 'button', className: 'gp-btn', text: '새로고침', onclick: () => void syncAll() }, topBar);
+    const btnAuth = el('button', {
+      type: 'button', className: 'gp-btn primary', text: 'Google 승인',
+      onclick: () => requestAuth(false, connected() && !hasWriteScope())
+    }, topBar);
     const btnDisconnect = el('button', { type: 'button', className: 'gp-btn danger', text: '연결 해제', onclick: () => disconnect() }, topBar);
 
-    // Filter box
-    const filterCard = el('div', { className: 'gp-card' }, body);
-    const search = el('input', { type: 'search', className: 'gp-input', placeholder: '파일명 · 지역 · 메모 · 분류 검색' }, filterCard);
-    const dateGrid = el('div', { className: 'gp-grid2' }, filterCard);
+    // Simplified Search UI ONLY: memo, dateFrom, dateTo, category, search button, reset button.
+    const searchSection = el('div', { className: 'gp-card' }, body);
+    const memoSearch = el('input', { type: 'search', className: 'gp-input', placeholder: '메모 내용 검색', 'aria-label': '메모 내용 검색' }, searchSection);
+    const dateGrid = el('div', { className: 'gp-grid2' }, searchSection);
     const dateFrom = el('input', { type: 'date', className: 'gp-input', 'aria-label': '시작 날짜' }, dateGrid);
     const dateTo = el('input', { type: 'date', className: 'gp-input', 'aria-label': '종료 날짜' }, dateGrid);
+    const catSelect = el('select', { className: 'gp-select', 'aria-label': '분류 선택' }, searchSection);
+    el('option', { value: '', text: '전체 분류' }, catSelect);
+    for (const item of CATEGORY_LIST) el('option', { value: item.key, text: item.key }, catSelect);
 
-    const selGrid = el('div', { className: 'gp-grid2' }, filterCard);
-    const catFilter = el('select', { className: 'gp-select', 'aria-label': '분류 필터' }, selGrid);
-    el('option', { value: '', text: '전체 분류' }, catFilter);
-    for (const [k, v] of Object.entries(CATEGORIES)) el('option', { value: k, text: v.label }, catFilter);
-
-    const regionFilter = el('select', { className: 'gp-select', 'aria-label': '지역 필터' }, selGrid);
-    el('option', { value: '', text: '전체 지역' }, regionFilter);
-
-    const selGrid2 = el('div', { className: 'gp-grid2' }, filterCard);
-    const statusFilter = el('select', { className: 'gp-select', 'aria-label': '상태 필터' }, selGrid2);
-    [
-      ['', '전체 상태'],
-      ['duplicate', '중복 의심'],
-      ['no_gps', 'GPS 없음'],
-      ['no_date', '촬영일 미확인']
-    ].forEach(([v, t]) => el('option', { value: v, text: t }, statusFilter));
-
-    const groupMode = el('select', { className: 'gp-select', 'aria-label': '그룹화 반경' }, selGrid2);
-    [
-      ['35', '그룹화: 35m'],
-      ['15', '그룹화: 15m'],
-      ['50', '그룹화: 50m'],
-      ['100', '그룹화: 100m'],
-      ['0', '그룹화 끄기']
-    ].forEach(([v, t]) => el('option', { value: v, text: t }, groupMode));
-
-    const optRow = el('div', { className: 'gp-row' }, filterCard);
-    const sameLabel = el('label', { className: 'gp-meta', style: 'display:flex;align-items:center;gap:4px' }, optRow);
-    const sameDateOnly = el('input', { type: 'checkbox', checked: true }, sameLabel);
-    sameLabel.appendChild(document.createTextNode('같은 촬영일만 묶기'));
-
-    const vpLabel = el('label', { className: 'gp-meta', style: 'display:flex;align-items:center;gap:4px' }, optRow);
-    const viewportOnly = el('input', { type: 'checkbox' }, vpLabel);
-    vpLabel.appendChild(document.createTextNode('현재 지도 범위만'));
-
-    const coordRow = el('div', { className: 'gp-row' }, filterCard);
-    const coordInput = el('input', { type: 'text', className: 'gp-input', style: 'flex:1', placeholder: '좌표 검색 (예: 37.47, 127.12)' }, coordRow);
-    const radiusInput = el('input', { type: 'number', className: 'gp-input', style: 'width:76px', value: '150', min: '10', max: '50000', 'aria-label': '검색 반경(m)' }, coordRow);
-    el('button', {
-      type: 'button', className: 'gp-btn', text: '적용',
-      onclick: () => {
-        const parts = coordInput.value.split(/[,\s]+/).map(Number).filter(Number.isFinite);
-        if (parts.length >= 2 && isValidPos({ lat: parts[0], lng: parts[1] })) {
-          coordFilter = { lat: parts[0], lng: parts[1], radius: Math.max(10, Number(radiusInput.value) || 150) };
-          root.HighwayApp?.map?.setView([coordFilter.lat, coordFilter.lng], 16);
-        } else coordFilter = null;
-        applyFilters();
-      }
-    }, coordRow);
+    const btnGrid = el('div', { className: 'gp-grid2' }, searchSection);
+    const applySearch = () => {
+      activeFilters = {
+        memo: memoSearch.value.trim(),
+        dateFrom: dateFrom.value,
+        dateTo: dateTo.value,
+        category: catSelect.value
+      };
+      listLimit = 80;
+      renderLayer();
+      updatePanelHeader();
+      renderList();
+    };
+    el('button', { type: 'button', className: 'gp-btn primary', text: '검색', onclick: applySearch }, btnGrid);
     el('button', {
       type: 'button', className: 'gp-btn', text: '초기화',
       onclick: () => {
-        search.value = ''; dateFrom.value = ''; dateTo.value = '';
-        catFilter.value = ''; regionFilter.value = ''; statusFilter.value = '';
-        coordInput.value = ''; coordFilter = null; viewportOnly.checked = false;
-        applyFilters();
+        memoSearch.value = ''; dateFrom.value = ''; dateTo.value = ''; catSelect.value = '';
+        applySearch();
       }
-    }, coordRow);
+    }, btnGrid);
+    memoSearch.addEventListener('keydown', e => { if (e.key === 'Enter') applySearch(); });
 
-    // Compact legend
-    const legend = el('div', { className: 'gp-row', style: 'gap:4px' }, filterCard);
-    for (const v of Object.values(CATEGORIES)) {
-      el('span', { className: 'gp-badge', style: 'background:' + v.color + ';font-size:10px', text: v.label }, legend);
-    }
-
-    // Portable PC <-> Mobile metadata sync (category, region, note only; no coords/tokens)
-    const metaRow = el('div', { className: 'gp-row' }, body);
-    el('button', { type: 'button', className: 'gp-btn', text: '분류·메모 내보내기', onclick: exportOverridesJson }, metaRow);
-    const importInput = el('input', { type: 'file', accept: 'application/json,.json', style: 'display:none' }, metaRow);
-    importInput.onchange = () => { importOverridesJson(importInput.files[0]); importInput.value = ''; };
-    el('button', { type: 'button', className: 'gp-btn', text: '가져오기', onclick: () => importInput.click() }, metaRow);
-
-    const stats = el('div', { className: 'gp-meta', style: 'color:#7dd3fc;font-weight:600', text: '사진 0장' }, body);
+    const stats = el('div', { className: 'gp-meta', style: 'color:#7dd3fc;font-weight:700', text: '사진 0장 · 직접기록 0건' }, body);
     const detail = el('div', {}, body);
-    const list = el('div', { style: 'display:grid;gap:5px' }, body);
+    const list = el('div', { style: 'display:grid;gap:6px' }, body);
 
-    // Fullscreen lightbox
+    // Lightbox
     const lightbox = el('div', { id: 'gp-lightbox', hidden: true, role: 'dialog', 'aria-modal': 'true', 'aria-label': '원본 사진 확대 보기' }, document.body);
     const lbTop = el('div', { className: 'gp-lb-top' }, lightbox);
     const lbTitle = el('strong', { text: '' }, lbTop);
     const lbTopBtns = el('div', { className: 'gp-row' }, lbTop);
     const lbStatus = el('span', { className: 'gp-meta', text: '' }, lbTopBtns);
     el('button', { type: 'button', className: 'gp-btn', text: '닫기 (Esc)', onclick: closeLightbox }, lbTopBtns);
-
     const lbStage = el('div', { className: 'gp-lb-stage' }, lightbox);
     const lbImg = el('img', { alt: '현장사진 원본' }, lbStage);
-    lbImg.onclick = () => {
-      if (!lightboxState) return;
-      lightboxState.zoomed = !lightboxState.zoomed;
-      lbImg.classList.toggle('zoomed', lightboxState.zoomed);
-    };
-
+    lbImg.onclick = () => { if (lightboxState) { lightboxState.zoomed = !lightboxState.zoomed; lbImg.classList.toggle('zoomed', lightboxState.zoomed); } };
     const lbBot = el('div', { className: 'gp-lb-bot' }, lightbox);
     const lbMeta = el('div', { className: 'gp-meta', style: 'flex:1' }, lbBot);
     const lbNav = el('div', { className: 'gp-row' }, lbBot);
-    const lbPrev = el('button', {
-      type: 'button', className: 'gp-btn', text: '◀ 이전',
-      onclick: () => { if (lightboxState && lightboxState.index > 0) { lightboxState.index--; lightboxState.zoomed = false; renderLightbox(); } }
-    }, lbNav);
-    const lbNext = el('button', {
-      type: 'button', className: 'gp-btn', text: '다음 ▶',
-      onclick: () => { if (lightboxState && lightboxState.index < lightboxState.photos.length - 1) { lightboxState.index++; lightboxState.zoomed = false; renderLightbox(); } }
-    }, lbNav);
+    const lbPrev = el('button', { type: 'button', className: 'gp-btn', text: '◀ 이전', onclick: () => { if (lightboxState && lightboxState.index > 0) { lightboxState.index--; lightboxState.zoomed = false; renderLightbox(); } } }, lbNav);
+    const lbNext = el('button', { type: 'button', className: 'gp-btn', text: '다음 ▶', onclick: () => { if (lightboxState && lightboxState.index < lightboxState.photos.length - 1) { lightboxState.index++; lightboxState.zoomed = false; renderLightbox(); } } }, lbNav);
 
     root.addEventListener('keydown', e => {
       if (!lightboxState || lightbox.hidden) return;
@@ -1633,48 +2162,33 @@
     });
 
     ui = {
-      panel, status, btnAuth, btnSync, btnFit, btnDisconnect,
-      search, dateFrom, dateTo, catFilter, regionFilter, statusFilter, groupMode, sameDateOnly, viewportOnly,
-      coordInput, radiusInput, stats, detail, list,
+      panel, status, btnAdd, btnSync, btnAuth, btnDisconnect,
+      searchSection, stats, detail, list,
       lightbox, lbTitle, lbStatus, lbImg, lbMeta, lbPrev, lbNext
     };
-
-    const applyFilters = () => {
-      listLimit = 80;
-      renderLayer();
-      updatePanelHeader();
-      renderFilteredList();
-    };
-    search.oninput = applyFilters;
-    dateFrom.onchange = dateTo.onchange = catFilter.onchange = regionFilter.onchange = statusFilter.onchange = groupMode.onchange = sameDateOnly.onchange = viewportOnly.onchange = applyFilters;
-    refreshRegionOptions();
-    applyFilters();
+    updatePanelHeader();
+    renderList();
   }
 
   function openPanel() {
     installPanel();
     ui.panel.hidden = false;
-    updatePanelHeader();
-    renderFilteredList();
+    if (viewMode === 'list') showListView();
+    else updatePanelHeader();
   }
 
   function onLayerToggle(checked) {
     layerVisible = !!checked;
-    if (!layerVisible) {
+    if (!layerVisible) { renderLayer(); return; }
+    if ((derivedPhotos.length > 0 || recordsDoc.manualRecords.length > 0) && connected()) {
       renderLayer();
       return;
     }
-    if (derivedPhotos.length > 0 && connected()) {
-      renderLayer();
-      return;
-    }
-    if (connected()) {
-      void syncFolder();
-    } else {
-      // Try silent renewal first if previously connected; otherwise run OAuth popup directly on checkbox click.
+    if (connected()) void syncAll();
+    else {
       const useSilent = hasAuthHint() && !silentTried;
       silentTried = true;
-      requestAuth(useSilent);
+      requestAuth(useSilent, false);
     }
   }
 
@@ -1683,6 +2197,7 @@
     layerCheckbox = document.getElementById('layer-photos');
     countEl = document.getElementById('count-photos');
     manageBtn = document.getElementById('btn-photos-manage');
+    updateCountBadge();
 
     if (layerCheckbox) {
       layerCheckbox.checked = false;
@@ -1692,6 +2207,7 @@
       manageBtn.addEventListener('click', e => {
         e.preventDefault();
         e.stopPropagation();
+        viewMode = 'list';
         openPanel();
       });
     }
@@ -1699,17 +2215,18 @@
     // Quietly preload GIS SDK (no popup, no auth) so checkbox click triggers OAuth synchronously.
     loadSdk().then(() => { try { ensureTokenClient(); } catch {} }).catch(() => {});
 
-    // Attempt silent token refresh when tab regains visibility while layer is ON and token expired.
     document.addEventListener('visibilitychange', () => {
       if (document.visibilityState === 'visible' && layerVisible && !connected() && hasAuthHint() && !authPending) {
-        requestAuth(true);
+        requestAuth(true, false);
       }
     });
 
     root.addEventListener('pagehide', () => {
       clearRefreshTimer();
+      cancelPickMode();
       revokeAllCaches();
       token = '';
+      grantedScopeStr = '';
       expiresAt = 0;
     });
   }
@@ -1718,9 +2235,10 @@
     ...publicApi,
     connected,
     disconnect,
-    sync: () => syncFolder(),
+    sync: () => syncAll(),
     openPanel,
-    getPhotos: () => [...derivedPhotos]
+    getPhotos: () => [...derivedPhotos],
+    getManualRecords: () => [...recordsDoc.manualRecords]
   });
 
   if (document.readyState === 'loading') {
