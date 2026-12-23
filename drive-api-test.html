@@ -1,0 +1,719 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta name="robots" content="noindex,nofollow">
+  <meta name="referrer" content="no-referrer">
+  <title>Highway GIS — Google Drive API v3 연동 검증</title>
+  <style>
+    :root {
+      color-scheme: dark;
+      --bg: #0b1120;
+      --card: #111827;
+      --border: #334155;
+      --text: #e2e8f0;
+      --muted: #94a3b8;
+      --accent: #0284c7;
+      --ok: #22c55e;
+      --warn: #f59e0b;
+      --err: #ef4444;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      padding: 20px;
+      background: var(--bg);
+      color: var(--text);
+      font: 14px/1.55 system-ui, -apple-system, "Segoe UI", sans-serif;
+    }
+    .wrap { max-width: 960px; margin: 0 auto; display: grid; gap: 16px; }
+    .card {
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 16px;
+    }
+    h1 { margin: 0 0 6px; font-size: 20px; }
+    h2 { margin: 0 0 10px; font-size: 16px; }
+    p.sub { margin: 0; color: var(--muted); font-size: 13px; }
+    .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); gap: 12px; }
+    label { display: block; font-size: 12px; color: var(--muted); margin-bottom: 4px; }
+    input, select {
+      width: 100%;
+      padding: 9px 10px;
+      border-radius: 6px;
+      border: 1px solid var(--border);
+      background: #020617;
+      color: var(--text);
+      font-size: 13px;
+    }
+    .actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 12px; }
+    button {
+      border: 1px solid #475569;
+      background: #1e293b;
+      color: #fff;
+      border-radius: 6px;
+      padding: 9px 14px;
+      font-size: 13px;
+      cursor: pointer;
+    }
+    button.primary { background: var(--accent); border-color: #38bdf8; font-weight: 600; }
+    button:disabled { opacity: 0.45; cursor: not-allowed; }
+    .status {
+      padding: 10px 12px;
+      border-radius: 8px;
+      background: #020617;
+      border: 1px solid var(--border);
+      font-size: 13px;
+      white-space: pre-wrap;
+      overflow-wrap: anywhere;
+    }
+    .ok { color: var(--ok); }
+    .warn { color: var(--warn); }
+    .err { color: var(--err); }
+    table { width: 100%; border-collapse: collapse; font-size: 13px; }
+    th, td {
+      border-bottom: 1px solid #1e293b;
+      padding: 7px 8px;
+      text-align: left;
+      vertical-align: top;
+      overflow-wrap: anywhere;
+    }
+    th { width: 220px; color: var(--muted); font-weight: 500; }
+    pre {
+      margin: 0;
+      padding: 12px;
+      border-radius: 8px;
+      background: #020617;
+      border: 1px solid #1e293b;
+      overflow: auto;
+      font-size: 12px;
+      max-height: 360px;
+    }
+    img.preview {
+      display: block;
+      max-width: 100%;
+      max-height: 480px;
+      object-fit: contain;
+      background: #020617;
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      margin-top: 8px;
+    }
+    .file-list { display: grid; gap: 6px; margin-top: 8px; }
+    .file-item {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 8px;
+      padding: 8px 10px;
+      border: 1px solid #1e293b;
+      border-radius: 6px;
+      background: #020617;
+    }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <section class="card">
+      <h1>Highway GIS — Google Drive API v3 연동 검증</h1>
+      <p class="sub">기존 GIS 화면과 분리된 독립 테스트 페이지입니다. 액세스 토큰은 브라우저 메모리에만 보관되며 어디에도 저장하거나 출력하지 않습니다.</p>
+    </section>
+
+    <section class="card">
+      <h2>1. OAuth 및 조회 대상 설정</h2>
+      <div class="grid">
+        <div>
+          <label for="client-id">OAuth 클라이언트 ID</label>
+          <input id="client-id" type="text" value="580980978883-famlfm07johm3pui3tfe3u88ohfjpe0p.apps.googleusercontent.com" autocomplete="off">
+        </div>
+        <div>
+          <label for="folder-id">Google Drive 폴더 ID (공개 저장소 미기재 — 직접 입력)</label>
+          <input id="folder-id" type="text" placeholder="폴더 URL 또는 폴더 ID 입력" autocomplete="off">
+        </div>
+        <div>
+          <label for="scope-select">요청 권한 범위 (Scope)</label>
+          <select id="scope-select">
+            <option value="https://www.googleapis.com/auth/drive.readonly" selected>drive.readonly (메타데이터 + 원본/EXIF 검증)</option>
+            <option value="https://www.googleapis.com/auth/drive.metadata.readonly">drive.metadata.readonly (메타데이터만 검증)</option>
+          </select>
+        </div>
+        <div>
+          <label for="file-name-hint">우선 조회할 파일명 (선택)</label>
+          <input id="file-name-hint" type="text" value="20261223-001.jpg" autocomplete="off">
+        </div>
+      </div>
+      <div class="actions">
+        <button id="btn-auth" class="primary" type="button">1) Google 로그인 및 승인</button>
+        <button id="btn-list" type="button" disabled>2) 폴더 목록 조회 (files.list)</button>
+        <button id="btn-fetch-first" type="button" disabled>3) 대상 사진 상세·원본·EXIF 검증</button>
+        <button id="btn-disconnect" type="button" disabled>토큰 해제</button>
+      </div>
+      <div id="status" class="status" role="status" style="margin-top:12px">대기 중: 폴더 ID를 입력하고 [1) Google 로그인 및 승인]을 클릭하세요.</div>
+    </section>
+
+    <section class="card">
+      <h2>2. 검증 결과 요약</h2>
+      <table>
+        <tbody id="summary-body">
+          <tr><th>OAuth 토큰 발급</th><td id="res-oauth">미실행</td></tr>
+          <tr><th>허용된 Scope</th><td id="res-scope">-</td></tr>
+          <tr><th>토큰 만료 예정</th><td id="res-expires">-</td></tr>
+          <tr><th>files.list HTTP 상태</th><td id="res-list-status">-</td></tr>
+          <tr><th>files.get HTTP 상태</th><td id="res-get-status">-</td></tr>
+          <tr><th>files.get?alt=media HTTP 상태</th><td id="res-media-status">-</td></tr>
+          <tr><th>파일 ID</th><td id="res-id">-</td></tr>
+          <tr><th>파일명</th><td id="res-name">-</td></tr>
+          <tr><th>MIME 타입 / 파일 용량</th><td id="res-size">-</td></tr>
+          <tr><th>이미지 크기 (API / 실제 디코딩)</th><td id="res-dim">-</td></tr>
+          <tr><th>GPS 위도·경도 (API 메타데이터)</th><td id="res-api-gps">-</td></tr>
+          <tr><th>GPS 위도·경도 (원본 EXIF 직접 분석)</th><td id="res-exif-gps">-</td></tr>
+          <tr><th>실제 촬영일시 (API imageMediaMetadata.time)</th><td id="res-api-time">-</td></tr>
+          <tr><th>실제 촬영일시 (원본 EXIF DateTimeOriginal)</th><td id="res-exif-time">-</td></tr>
+          <tr><th>Drive 생성/수정 시각 (참고용, 촬영일 대체 금지)</th><td id="res-drive-times">-</td></tr>
+          <tr><th>원본 이미지 조회 가능 여부</th><td id="res-img-ok">-</td></tr>
+        </tbody>
+      </table>
+      <div id="preview-wrap" hidden style="margin-top:12px">
+        <div class="sub">원본 이미지 미리보기 (브라우저 메모리 Blob URL, 페이지 이탈 시 해제)</div>
+        <img id="preview-img" class="preview" alt="Drive 원본 사진 미리보기">
+      </div>
+    </section>
+
+    <section class="card" id="files-card" hidden>
+      <h2>3. 폴더 내 조회된 파일 목록 (최대 10건)</h2>
+      <div id="file-list" class="file-list"></div>
+    </section>
+
+    <section class="card">
+      <h2>4. 원본 응답 / 진단 로그 (토큰 제외)</h2>
+      <pre id="raw-json">{}</pre>
+    </section>
+  </div>
+
+  <script>
+    (function () {
+      'use strict';
+
+      const API = 'https://www.googleapis.com/drive/v3';
+      const FIELDS = 'id,name,size,mimeType,createdTime,modifiedTime,imageMediaMetadata(time,location,width,height,rotation),thumbnailLink';
+      const LIST_FIELDS = 'nextPageToken,files(' + FIELDS + ')';
+
+      const $ = id => document.getElementById(id);
+      const clientIdInput = $('client-id');
+      const folderIdInput = $('folder-id');
+      const scopeSelect = $('scope-select');
+      const fileHintInput = $('file-name-hint');
+      const btnAuth = $('btn-auth');
+      const btnList = $('btn-list');
+      const btnFetchFirst = $('btn-fetch-first');
+      const btnDisconnect = $('btn-disconnect');
+      const statusEl = $('status');
+      const rawJsonEl = $('raw-json');
+      const filesCard = $('files-card');
+      const fileListEl = $('file-list');
+      const previewWrap = $('preview-wrap');
+      const previewImg = $('preview-img');
+
+      let accessToken = '';
+      let grantedScope = '';
+      let expiresAt = 0;
+      let tokenClient = null;
+      let activeClientId = '';
+      let activeScope = '';
+      let sdkPromise = null;
+      let listedFiles = [];
+      let previewUrl = '';
+      let diagnostics = {};
+
+      // Optionally read #folder=... from URL fragment strictly into input (never committed or persisted).
+      try {
+        const hashParams = new URLSearchParams(location.hash.replace(/^#/, ''));
+        const f = hashParams.get('folder');
+        if (f) folderIdInput.value = extractFolderId(f);
+      } catch {}
+
+      function extractFolderId(raw) {
+        const s = String(raw || '').trim();
+        const m = s.match(/\/folders\/([A-Za-z0-9_-]+)/);
+        if (m) return m[1];
+        const q = s.match(/[?&]id=([A-Za-z0-9_-]+)/);
+        if (q) return q[1];
+        return s;
+      }
+
+      function setStatus(msg, cls) {
+        statusEl.textContent = msg;
+        statusEl.className = 'status' + (cls ? ' ' + cls : '');
+      }
+
+      function setText(id, val, cls) {
+        const el = $(id);
+        el.textContent = val;
+        el.className = cls || '';
+      }
+
+      function updateLog(key, value) {
+        diagnostics[key] = value;
+        rawJsonEl.textContent = JSON.stringify(diagnostics, null, 2);
+      }
+
+      function revokePreview() {
+        if (previewUrl) {
+          URL.revokeObjectURL(previewUrl);
+          previewUrl = '';
+        }
+        previewImg.removeAttribute('src');
+        previewWrap.hidden = true;
+      }
+
+      function hasValidToken() {
+        return !!accessToken && Date.now() < expiresAt - 15000;
+      }
+
+      function updateButtons() {
+        const ok = hasValidToken();
+        btnList.disabled = !ok;
+        btnFetchFirst.disabled = !ok || listedFiles.length === 0;
+        btnDisconnect.disabled = !accessToken;
+      }
+
+      function clearToken(reason) {
+        accessToken = '';
+        grantedScope = '';
+        expiresAt = 0;
+        revokePreview();
+        updateButtons();
+        if (reason) setStatus(reason, 'warn');
+      }
+
+      function loadGisSdk() {
+        if (window.google && window.google.accounts && window.google.accounts.oauth2) {
+          return Promise.resolve();
+        }
+        if (!sdkPromise) {
+          sdkPromise = new Promise((resolve, reject) => {
+            const s = document.createElement('script');
+            s.src = 'https://accounts.google.com/gsi/client';
+            s.async = true;
+            const timer = setTimeout(() => {
+              s.remove();
+              sdkPromise = null;
+              reject(new Error('Google Identity Services SDK 로드 시간 초과'));
+            }, 20000);
+            s.onload = () => {
+              clearTimeout(timer);
+              if (window.google && window.google.accounts && window.google.accounts.oauth2) resolve();
+              else reject(new Error('GIS SDK 로드 완료 후 oauth2 객체를 찾을 수 없습니다.'));
+            };
+            s.onerror = () => {
+              clearTimeout(timer);
+              s.remove();
+              sdkPromise = null;
+              reject(new Error('GIS SDK 스크립트 로드 실패 (네트워크 또는 차단 확인)'));
+            };
+            document.head.appendChild(s);
+          });
+        }
+        return sdkPromise;
+      }
+
+      function formatBytes(bytes) {
+        const n = Number(bytes);
+        if (!Number.isFinite(n)) return '-';
+        if (n < 1024) return n + ' B';
+        if (n < 1024 * 1024) return (n / 1024).toFixed(1) + ' KB (' + n + ' B)';
+        return (n / (1024 * 1024)).toFixed(2) + ' MB (' + n + ' B)';
+      }
+
+      async function driveFetch(url) {
+        if (!hasValidToken()) {
+          clearToken('토큰이 없거나 만료되었습니다. 다시 로그인하세요.');
+          throw new Error('토큰 만료 또는 미발급');
+        }
+        const resp = await fetch(url, {
+          headers: { Authorization: 'Bearer ' + accessToken },
+          cache: 'no-store',
+          credentials: 'omit'
+        });
+        if (resp.status === 401) {
+          clearToken('Drive API 401 Unauthorized — 토큰 만료 또는 무효. 재인증이 필요합니다.');
+        }
+        return resp;
+      }
+
+      function parseExif(buffer) {
+        const out = { found: false, notes: [] };
+        try {
+          const bytes = new Uint8Array(buffer);
+          const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+          const dec = new TextDecoder('ascii');
+          if (bytes.length < 4 || view.getUint16(0) !== 0xffd8) {
+            out.notes.push('JPEG 시그니처(FF D8)가 아닙니다.');
+            return out;
+          }
+          let p = 2;
+          while (p + 4 <= bytes.length) {
+            if (bytes[p] !== 0xff) {
+              out.notes.push('JPEG 세그먼트 마커 종료 위치: ' + p);
+              break;
+            }
+            while (p < bytes.length && bytes[p] === 0xff) p++;
+            if (p >= bytes.length) break;
+            const marker = bytes[p++];
+            if (marker === 0xda || marker === 0xd9) break;
+            if (marker === 0x01 || (marker >= 0xd0 && marker <= 0xd7)) continue;
+            if (p + 2 > bytes.length) break;
+            const segLen = view.getUint16(p);
+            if (segLen < 2 || p + segLen > bytes.length) break;
+            const segStart = p + 2;
+            const segEnd = p + segLen;
+            p = segEnd;
+
+            if (marker !== 0xe1 || segEnd - segStart < 14) continue;
+            if (dec.decode(bytes.subarray(segStart, segStart + 6)) !== 'Exif\0\0') continue;
+
+            const tiff = segStart + 6;
+            const endian = view.getUint16(tiff);
+            const le = endian === 0x4949;
+            if (!le && endian !== 0x4d4d) {
+              out.notes.push('TIFF 바이트 오더 오류');
+              continue;
+            }
+            const ok = (off, n) => Number.isInteger(off) && off >= tiff && n >= 0 && off + n <= segEnd;
+            const u16 = off => { if (!ok(off, 2)) throw new Error('OOB u16'); return view.getUint16(off, le); };
+            const u32 = off => { if (!ok(off, 4)) throw new Error('OOB u32'); return view.getUint32(off, le); };
+            const s32 = off => { if (!ok(off, 4)) throw new Error('OOB s32'); return view.getInt32(off, le); };
+            if (u16(tiff + 2) !== 42) {
+              out.notes.push('TIFF 매직 넘버(42) 불일치');
+              continue;
+            }
+
+            out.found = true;
+            const TYPE_SIZE = { 1: 1, 2: 1, 3: 2, 4: 4, 5: 8, 7: 1, 9: 4, 10: 8 };
+            const readIfd = relOff => {
+              const map = new Map();
+              if (!relOff) return map;
+              const base = tiff + relOff;
+              const count = u16(base);
+              if (count > 512 || !ok(base + 2, count * 12)) throw new Error('IFD 범위 초과');
+              for (let i = 0; i < count; i++) {
+                const e = base + 2 + i * 12;
+                const tag = u16(e);
+                const type = u16(e + 2);
+                const num = u32(e + 4);
+                const sz = TYPE_SIZE[type];
+                if (!sz || num > 4096) continue;
+                const len = sz * num;
+                const valOff = len <= 4 ? e + 8 : tiff + u32(e + 8);
+                if (ok(valOff, len)) map.set(tag, { type, num, valOff, len });
+              }
+              return map;
+            };
+
+            const readAscii = entry => entry && entry.type === 2
+              ? dec.decode(bytes.subarray(entry.valOff, entry.valOff + entry.len)).split('\0')[0].trim()
+              : '';
+            const readPtr = entry => entry && entry.type === 4 && entry.num === 1 ? u32(entry.valOff) : 0;
+            const readRational = (entry, idx, signed) => {
+              if (!entry || idx >= entry.num) return NaN;
+              const off = entry.valOff + idx * 8;
+              const num = signed ? s32(off) : u32(off);
+              const den = signed ? s32(off + 4) : u32(off + 4);
+              if (!den) return NaN;
+              return num / den;
+            };
+            const readDms = entry => {
+              if (!entry || entry.type !== 5 || entry.num !== 3) return NaN;
+              const d = readRational(entry, 0, false);
+              const m = readRational(entry, 1, false);
+              const s = readRational(entry, 2, false);
+              if (!Number.isFinite(d) || !Number.isFinite(m) || !Number.isFinite(s)) return NaN;
+              if (m >= 60 || s >= 60) return NaN;
+              return d + m / 60 + s / 3600;
+            };
+
+            const ifd0 = readIfd(u32(tiff + 4));
+            const exifIfd = ifd0.has(0x8769) ? readIfd(readPtr(ifd0.get(0x8769))) : new Map();
+            const gpsIfd = ifd0.has(0x8825) ? readIfd(readPtr(ifd0.get(0x8825))) : new Map();
+
+            out.make = readAscii(ifd0.get(0x010f)) || null;
+            out.model = readAscii(ifd0.get(0x0110)) || null;
+            out.dateTimeOriginal = readAscii(exifIfd.get(0x9003)) || null;
+            out.offsetTimeOriginal = readAscii(exifIfd.get(0x9011)) || null;
+            out.dateTimeDigitized = readAscii(exifIfd.get(0x9004)) || null;
+            out.dateTime = readAscii(ifd0.get(0x0132)) || null;
+
+            const latRef = readAscii(gpsIfd.get(1));
+            const lngRef = readAscii(gpsIfd.get(3));
+            const latVal = readDms(gpsIfd.get(2));
+            const lngVal = readDms(gpsIfd.get(4));
+            if (/^[NS]$/.test(latRef) && /^[EW]$/.test(lngRef) && Number.isFinite(latVal) && Number.isFinite(lngVal)) {
+              const lat = latVal * (latRef === 'S' ? -1 : 1);
+              const lng = lngVal * (lngRef === 'W' ? -1 : 1);
+              if (lat >= -90 && lat <= 90 && lng >= -180 && lng <= 180) {
+                out.gps = { latitude: Number(lat.toFixed(7)), longitude: Number(lng.toFixed(7)), latRef, lngRef };
+              }
+            }
+            const altEntry = gpsIfd.get(6);
+            if (altEntry && (altEntry.type === 5 || altEntry.type === 10)) {
+              const alt = readRational(altEntry, 0, altEntry.type === 10);
+              const altRefEntry = gpsIfd.get(5);
+              const altRef = altRefEntry ? bytes[altRefEntry.valOff] : 0;
+              if (Number.isFinite(alt)) {
+                out.gps = out.gps || {};
+                out.gps.altitude = Number((altRef === 1 ? -alt : alt).toFixed(2));
+              }
+            }
+            const gpsDate = readAscii(gpsIfd.get(29));
+            if (gpsDate) out.gpsDateStamp = gpsDate;
+            return out;
+          }
+          if (!out.found) out.notes.push('APP1 EXIF 세그먼트를 찾지 못했습니다.');
+        } catch (err) {
+          out.notes.push('EXIF 파싱 오류: ' + (err && err.message ? err.message : String(err)));
+        }
+        return out;
+      }
+
+      async function runList() {
+        const folderId = extractFolderId(folderIdInput.value);
+        if (!folderId) {
+          setStatus('Drive 폴더 ID(또는 폴더 URL)를 입력하세요.', 'warn');
+          return;
+        }
+        folderIdInput.value = folderId;
+        listedFiles = [];
+        fileListEl.replaceChildren();
+        filesCard.hidden = true;
+        setStatus('Drive API files.list 호출 중...', '');
+
+        // Check folder metadata itself to distinguish permission error vs empty folder.
+        const folderResp = await driveFetch(
+          API + '/files/' + encodeURIComponent(folderId) +
+          '?fields=id,name,mimeType,trashed,capabilities(canListChildren)&supportsAllDrives=true'
+        );
+        const folderJson = await folderResp.json().catch(() => ({}));
+        updateLog('folderCheck', { status: folderResp.status, body: folderJson });
+
+        const q = "'" + folderId.replace(/\\/g, '\\\\').replace(/'/g, "\\'") + "' in parents and trashed = false";
+        const params = new URLSearchParams({
+          q,
+          pageSize: '10',
+          orderBy: 'name',
+          fields: LIST_FIELDS,
+          includeItemsFromAllDrives: 'true',
+          supportsAllDrives: 'true'
+        });
+        const resp = await driveFetch(API + '/files?' + params.toString());
+        const json = await resp.json().catch(() => ({}));
+        setText('res-list-status', 'HTTP ' + resp.status + ' ' + resp.statusText, resp.ok ? 'ok' : 'err');
+        updateLog('filesList', { status: resp.status, body: json });
+
+        if (!resp.ok) {
+          setStatus('files.list 실패: HTTP ' + resp.status + ' — ' + (json.error && json.error.message ? json.error.message : resp.statusText), 'err');
+          updateButtons();
+          return;
+        }
+
+        listedFiles = Array.isArray(json.files) ? json.files : [];
+        filesCard.hidden = false;
+        if (listedFiles.length === 0) {
+          const empty = document.createElement('div');
+          empty.textContent = '조회된 파일이 없습니다. 폴더 ID 또는 현재 승인한 Google 계정을 확인하세요.';
+          fileListEl.appendChild(empty);
+          setStatus('files.list 성공(HTTP 200)이나 파일 0건 반환', 'warn');
+          updateButtons();
+          return;
+        }
+
+        for (const f of listedFiles) {
+          const row = document.createElement('div');
+          row.className = 'file-item';
+          const info = document.createElement('div');
+          info.textContent = f.name + ' (' + formatBytes(f.size) + ', ' + f.mimeType + ')';
+          const btn = document.createElement('button');
+          btn.type = 'button';
+          btn.textContent = '이 파일 검증';
+          btn.onclick = () => void inspectFile(f.id);
+          row.append(info, btn);
+          fileListEl.appendChild(row);
+        }
+
+        updateButtons();
+        setStatus('files.list 성공(HTTP 200): ' + listedFiles.length + '건 조회됨. 대상 사진 검증을 진행합니다.', 'ok');
+      }
+
+      async function inspectFile(fileId) {
+        if (!fileId) return;
+        revokePreview();
+        setStatus('files.get 메타데이터 조회 중... (' + fileId + ')', '');
+
+        const getUrl = API + '/files/' + encodeURIComponent(fileId) +
+          '?fields=' + encodeURIComponent(FIELDS) + '&supportsAllDrives=true';
+        const getResp = await driveFetch(getUrl);
+        const meta = await getResp.json().catch(() => ({}));
+        setText('res-get-status', 'HTTP ' + getResp.status + ' ' + getResp.statusText, getResp.ok ? 'ok' : 'err');
+        updateLog('filesGet', { status: getResp.status, body: meta });
+
+        if (!getResp.ok) {
+          setStatus('files.get 실패: HTTP ' + getResp.status + ' — ' + (meta.error && meta.error.message ? meta.error.message : getResp.statusText), 'err');
+          return;
+        }
+
+        const imm = meta.imageMediaMetadata || {};
+        setText('res-id', meta.id || '-');
+        setText('res-name', meta.name || '-');
+        setText('res-size', (meta.mimeType || '-') + ' / ' + formatBytes(meta.size));
+        setText('res-dim', (imm.width && imm.height ? imm.width + ' x ' + imm.height : 'API 메타데이터 없음') + ' (원본 디코딩 대기)');
+        if (imm.location && imm.location.latitude != null && imm.location.longitude != null) {
+          setText('res-api-gps', imm.location.latitude + ', ' + imm.location.longitude + (imm.location.altitude != null ? ' (alt ' + imm.location.altitude + 'm)' : ''), 'ok');
+        } else {
+          setText('res-api-gps', '없음 (원본 EXIF 확인 필요)', 'warn');
+        }
+        setText('res-api-time', imm.time ? imm.time : '없음 (원본 EXIF 확인 필요)', imm.time ? 'ok' : 'warn');
+        setText('res-drive-times', 'created: ' + (meta.createdTime || '-') + ' / modified: ' + (meta.modifiedTime || '-'));
+
+        const canReadMedia = grantedScope.includes('drive.readonly') && !grantedScope.includes('drive.metadata.readonly')
+          || (window.google && window.google.accounts && window.google.accounts.oauth2 &&
+              window.google.accounts.oauth2.hasGrantedAllScopes({ scope: grantedScope }, 'https://www.googleapis.com/auth/drive.readonly'));
+
+        if (!canReadMedia) {
+          setText('res-media-status', '건너뜀 (drive.metadata.readonly 권한)', 'warn');
+          setText('res-exif-gps', '원본 읽기 권한 필요 (drive.readonly)', 'warn');
+          setText('res-exif-time', '원본 읽기 권한 필요 (drive.readonly)', 'warn');
+          setText('res-img-ok', '건너뜀 (drive.metadata.readonly)', 'warn');
+          setStatus('메타데이터 조회 완료 (원본 EXIF 확인은 drive.readonly 권한으로 실행)', 'ok');
+          return;
+        }
+
+        setStatus('files.get?alt=media 원본 다운로드 및 EXIF 분석 중...', '');
+        const mediaResp = await driveFetch(API + '/files/' + encodeURIComponent(fileId) + '?alt=media&supportsAllDrives=true');
+        setText('res-media-status', 'HTTP ' + mediaResp.status + ' ' + mediaResp.statusText, mediaResp.ok ? 'ok' : 'err');
+        if (!mediaResp.ok) {
+          const errText = await mediaResp.text().catch(() => '');
+          updateLog('filesMedia', { status: mediaResp.status, error: errText.slice(0, 1000) });
+          setText('res-img-ok', '실패 (HTTP ' + mediaResp.status + ')', 'err');
+          setStatus('원본 조회 실패: HTTP ' + mediaResp.status, 'err');
+          return;
+        }
+
+        const buf = await mediaResp.arrayBuffer();
+        const exif = parseExif(buf);
+        updateLog('exifAnalysis', { byteLength: buf.byteLength, exif });
+
+        if (exif.gps && exif.gps.latitude != null && exif.gps.longitude != null) {
+          setText('res-exif-gps', exif.gps.latitude + ', ' + exif.gps.longitude + (exif.gps.altitude != null ? ' (alt ' + exif.gps.altitude + 'm)' : ''), 'ok');
+        } else {
+          setText('res-exif-gps', 'EXIF 내 GPS 없음' + (exif.notes.length ? ' (' + exif.notes.join('; ') + ')' : ''), 'warn');
+        }
+
+        const exifTime = exif.dateTimeOriginal
+          ? exif.dateTimeOriginal + (exif.offsetTimeOriginal ? ' ' + exif.offsetTimeOriginal : '') + ' [DateTimeOriginal]'
+          : exif.dateTimeDigitized
+            ? exif.dateTimeDigitized + ' [DateTimeDigitized]'
+            : exif.dateTime
+              ? exif.dateTime + ' [IFD0 DateTime]'
+              : '';
+        setText('res-exif-time', exifTime || 'EXIF 내 촬영일시 없음', exifTime ? 'ok' : 'warn');
+
+        const blob = new Blob([buf], { type: meta.mimeType || 'image/jpeg' });
+        previewUrl = URL.createObjectURL(blob);
+        previewWrap.hidden = false;
+        previewImg.onload = () => {
+          setText('res-dim', (imm.width && imm.height ? imm.width + ' x ' + imm.height : 'API 없음') + ' / 실제: ' + previewImg.naturalWidth + ' x ' + previewImg.naturalHeight);
+          setText('res-img-ok', '가능 (Blob ' + formatBytes(blob.size) + ', ' + previewImg.naturalWidth + 'x' + previewImg.naturalHeight + ')', 'ok');
+        };
+        previewImg.onerror = () => {
+          setText('res-img-ok', '이미지 디코딩 실패', 'err');
+        };
+        previewImg.src = previewUrl;
+        setStatus('검증 완료: files.list / files.get / 원본 조회 / EXIF 분석 실행 완료', 'ok');
+      }
+
+      btnAuth.onclick = async () => {
+        const cid = clientIdInput.value.trim();
+        const scope = scopeSelect.value;
+        if (!cid) {
+          setStatus('OAuth 클라이언트 ID를 입력하세요.', 'warn');
+          return;
+        }
+        try {
+          setStatus('Google Identity Services SDK 로드 중...', '');
+          await loadGisSdk();
+          if (!tokenClient || activeClientId !== cid || activeScope !== scope) {
+            activeClientId = cid;
+            activeScope = scope;
+            tokenClient = window.google.accounts.oauth2.initTokenClient({
+              client_id: cid,
+              scope,
+              include_granted_scopes: false,
+              callback: async resp => {
+                if (resp.error) {
+                  setText('res-oauth', '실패: ' + resp.error, 'err');
+                  updateLog('oauthError', { error: resp.error, error_description: resp.error_description || null, error_uri: resp.error_uri || null });
+                  clearToken('OAuth 승인 실패: ' + resp.error + (resp.error_description ? ' — ' + resp.error_description : ''));
+                  return;
+                }
+                accessToken = resp.access_token || '';
+                grantedScope = resp.scope || scope;
+                const ttl = Number(resp.expires_in || 3600);
+                expiresAt = Date.now() + ttl * 1000;
+                const ok = !!accessToken;
+                setText('res-oauth', ok ? '성공 (메모리 보관, 미출력)' : '실패 (빈 토큰)', ok ? 'ok' : 'err');
+                setText('res-scope', grantedScope || '-');
+                setText('res-expires', new Date(expiresAt).toLocaleString('ko-KR') + ' (약 ' + ttl + '초)');
+                updateLog('oauthSuccess', { tokenIssued: ok, expiresIn: ttl, scope: grantedScope, tokenType: resp.token_type || null });
+                updateButtons();
+                if (ok) {
+                  setStatus('OAuth 토큰 발급 성공! 폴더 ID가 있으면 목록 조회를 시작할 수 있습니다.', 'ok');
+                  if (extractFolderId(folderIdInput.value)) {
+                    await runList();
+                    if (listedFiles.length > 0) {
+                      const hint = fileHintInput.value.trim();
+                      const match = hint ? listedFiles.find(f => f.name === hint) : null;
+                      await inspectFile((match || listedFiles[0]).id);
+                    }
+                  }
+                }
+              },
+              error_callback: err => {
+                const type = err && err.type ? err.type : 'unknown';
+                setText('res-oauth', '오류 콜백: ' + type, 'err');
+                updateLog('oauthErrorCallback', { type, message: err && err.message ? err.message : null });
+                setStatus('OAuth 팝업 오류: ' + type + ' (팝업 차단 또는 사용자 닫기 확인)', 'err');
+              }
+            });
+          }
+          setStatus('Google OAuth 승인 팝업을 요청했습니다...', '');
+          tokenClient.requestAccessToken({ prompt: 'select_account' });
+        } catch (err) {
+          setStatus('OAuth 초기화 실패: ' + (err && err.message ? err.message : String(err)), 'err');
+        }
+      };
+
+      btnList.onclick = () => void runList().catch(err => setStatus('오류: ' + err.message, 'err'));
+
+      btnFetchFirst.onclick = () => {
+        if (!listedFiles.length) return;
+        const hint = fileHintInput.value.trim();
+        const match = hint ? listedFiles.find(f => f.name === hint) : null;
+        void inspectFile((match || listedFiles[0]).id).catch(err => setStatus('오류: ' + err.message, 'err'));
+      };
+
+      btnDisconnect.onclick = () => {
+        const tok = accessToken;
+        clearToken('토큰을 메모리에서 해제했습니다.');
+        setText('res-oauth', '해제됨');
+        if (tok && window.google && window.google.accounts && window.google.accounts.oauth2) {
+          try { window.google.accounts.oauth2.revoke(tok, () => {}); } catch {}
+        }
+      };
+
+      window.addEventListener('pagehide', revokePreview);
+      updateButtons();
+    })();
+  </script>
+</body>
+</html>
