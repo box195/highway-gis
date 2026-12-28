@@ -69,6 +69,28 @@ async function load(){
       if(month?.month!=='2026-12'||month.groups?.length!==45||month.cell_count!==160||month.branches?.join('|')!=='경기광주지사|동서울지사')throw new Error('December validation');
       data={...data,months:[...data.months.filter(m=>m.month!=='2026-12'),month]};
     }catch(error){console.warn('[InspectionHistory] December unavailable:',error);}
+    // ITS monthly v1
+    const monthlyKeys = ["2027-01"];
+    const additions=await Promise.all(monthlyKeys.map(async key=>{
+      try{
+        const r=await fetch(new URL('./inspection-history-'+key+'.enc.json',import.meta.url));
+        if(!r.ok)throw new Error('monthly download');
+        const raw=await r.json();
+        if(!raw.encrypted||raw.packing!=='gzip-json')throw new Error('monthly file');
+        const ciphertext=Array.from(atob(raw.ciphertext_base64),c=>c.charCodeAt(0));
+        const packed=await app.decrypt({encrypted:true,iv:raw.iv,ciphertext});
+        if(packed?.format!=='gzip-json')throw new Error('monthly format');
+        const bytes=Uint8Array.from(atob(packed.payload),c=>c.charCodeAt(0));
+        const stream=new Blob([bytes]).stream().pipeThrough(new DecompressionStream('gzip'));
+        const m=await new Response(stream).json();
+        if(m.month!==key||m.branches.join('|')!=='경기광주지사|동서울지사'||
+           !m.groups.length||m.groups.some(g=>!g.date.startsWith(key+'-')||!m.branches.includes(g.branch))||
+           m.groups.reduce((n,g)=>n+g.items.length,0)!==m.cell_count)throw new Error('monthly validation');
+        return m;
+      }catch(err){console.warn('[InspectionHistory]',key,err);return null;}
+    }));
+    data={...data,months:[...data.months,...additions.filter(m=>m&&!data.months.some(old=>old.month===m.month))]};
+    // End ITS monthly v1
     const previous=select.value;
     archive=data;select.replaceChildren(new Option(select.options[0].textContent,'current'),...archiveMonths(archive).map(m=>new Option(`${monthLabel(m.month)} · ${m.source_kind}`,m.month)));
     if(monthSelectedByUser)select.value=previous;
