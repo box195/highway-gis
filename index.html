@@ -8433,8 +8433,7 @@
 
 
 
-            const monthKey = window.InspectionApp?.monthOverride || Object.keys(schedule).filter(k => /^\d{4}-\d{2}-\d{2}$/.test(k)).sort().at(-1)?.slice(0, 7)
-        || new Date().getFullYear() + '-' + String(new Date().getMonth() + 1).padStart(2, '0');
+            const monthKey = window.InspectionApp?.monthOverride || new Date().getFullYear() + '-' + String(new Date().getMonth() + 1).padStart(2, '0');
       const [year, month] = monthKey.split('-').map(Number);
       const firstWeekday = new Date(year, month - 1, 1).getDay();
       const daysInMonth = new Date(year, month, 0).getDate();
@@ -8733,47 +8732,8 @@
 
 
 
-      // 2. First upcoming date >= today
-
-
-
-      const upcoming = dates.find(d => d >= todayStr);
-
-
-
-      if (upcoming) return upcoming;
-
-
-
-
-
-
-
-      // 3. Match the day in the latest month supplied by the active data pack
-
-
-
-      const octDay = `${dates[dates.length - 1].slice(0,7)}-${da}`;
-
-
-
-      if (schedule[octDay]) return octDay;
-
-
-
-      const octUpcoming = dates.find(d => d >= octDay);
-
-
-
-      if (octUpcoming) return octUpcoming;
-
-
-
-
-
-
-
-      return dates[dates.length - 1];
+      // Do not jump to another month or day when today has no plan.
+      return null;
 
 
 
@@ -15378,7 +15338,7 @@
       officeFor: findMatchingOffice
     };
   </script>
-  <script type="module" src="./data/inspection-history.mjs?v=20261109-latest"></script>
+  <script type="module" src="./data/inspection-history.mjs?v=20261228-current-month"></script>
   <script type="module" src="./data/highway-navigation.mjs?v=20261125-cheonggye1"></script>
   <script type="module" src="./data/quick-navigation.mjs?v=20261125-cheonggye1"></script>
 </body>
