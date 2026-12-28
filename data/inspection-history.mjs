@@ -35,8 +35,9 @@ function applyMonth(){
 function applyDefaultMonth(){
   if(!archive||!app.data.branch_code)return;
   if(!monthSelectedByUser){
-    const latest=archiveMonths(archive)[0]?.month;
-    select.value=latest&&latest>(currentPackMonth()||'')?latest:'current';
+    const now=new Date();
+    const todayMonth=`${now.getFullYear()}-${String(now.getMonth()+1).padStart(2,'0')}`;
+    select.value=archive.months.some(m=>m.month===todayMonth)?todayMonth:'current';
   }
   if(selectedMonth()||app.scheduleOverride)applyMonth();
   else labels();
