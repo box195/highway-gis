@@ -8,7 +8,7 @@
 (function (root) {
   'use strict';
 
-  const VERSION = 'v3.9.1-drive-inbox';
+  const VERSION = 'v3.9.2-drive-inbox';
   const CLIENT_ID = '580980978883-famlfm07johm3pui3tfe3u88ohfjpe0p.apps.googleusercontent.com';
   const TARGET_FOLDER_NAME = 'GIS_현장기록';
   const RECORDS_FILENAME = 'gis-field-records.json';
@@ -776,6 +776,12 @@
     return groups;
   }
 
+  // Sort only the list; preserve chronological clustering and map marker order.
+  function orderPhotoGroupsNewestFirst(groups) {
+    const latestTime = g => g.photos.reduce((max, p) => (p.time || '') > max ? p.time : max, '');
+    return [...groups].sort((a, b) => (b.date || '').localeCompare(a.date || '') || latestTime(b).localeCompare(latestTime(a)));
+  }
+
   // Simplified search filter: memo content ONLY, capture/created date range, category.
   function filterRecords(items, criteria, getDateFn) {
     const c = criteria || {};
@@ -849,6 +855,7 @@
     convertLegacyOverridesToPhotos,
     detectDuplicates,
     groupPhotos,
+    orderPhotoGroupsNewestFirst,
     filterRecords,
     isImageDriveFile,
     jpegExifSegment, updateExifGeometry, insertExif, sameCaptureExif, captureMetadata, xmpCaptureFields, xmpCaptureSegment, compressFieldPhoto, unzipFieldPhotos, inspectUploadGps
@@ -935,7 +942,7 @@
   async function sessionRpc(action,args={},key=sessionKey,signal=undefined){
     if(!sessionEndpoint)throw new Error('세션 서버 미연결');
     const r=await fetch(sessionEndpoint,{method:'POST',headers:{'Content-Type':'text/plain;charset=UTF-8'},credentials:'omit',referrerPolicy:'no-referrer',cache:'no-store',signal,body:JSON.stringify({...args,action,key})});
-    if(!r.ok)throw new Error('세션 서버 접속 실패 (HTTP '+r.status+')');
+    if(!r.ok){const e=new Error('세션 서버 접속 실패 (HTTP '+r.status+')');e.status=r.status;throw e;}
     const data=await r.json();
     if(!data.ok){
       const e=new Error(data.error?.message||'세션 요청 실패');e.status=data.status||500;throw e;
@@ -1082,8 +1089,14 @@
     if(published.verified!==true||published.size!==verified.length)throw Error('GIS 적용 확인 실패');
     return published;
   }
+  async function inboxSafeRead(action,args,key){
+    for(let i=0;;i++){
+      try{return await sessionRpc(action,args,key);}
+      catch(e){if(i>=2||(e.status&&e.status!==429&&e.status<500))throw e;await new Promise(r=>root.setTimeout(r,1000*(i+1)));}
+    }
+  }
   function maybeRunInbox(){
-    if(!sessionReady||inboxBusy||document.visibilityState!=='visible'||Date.now()-inboxLastCheck<15000)return;
+    if(!sessionReady||inboxBusy||document.visibilityState!=='visible'||Date.now()-inboxLastCheck<5000)return;
     void runInbox();
   }
   async function runInbox(manual=false,mode='auto'){
@@ -1096,16 +1109,21 @@
       const key=sessionKey;let pageToken='';
       do {
         if(!sessionReady||key!==sessionKey)throw Error('Drive 연결 종료');
-        const page=await sessionRpc('inboxList',{pageToken},key);pages++;
+        const page=await inboxSafeRead('inboxList',{pageToken},key);pages++;
+        const entries=[];
         for(const e of page.files||[]){
           if(!e.eligible){skipped++;continue;}
           if(e.done&&!e.cleanupPending){already++;continue;}
           if(seen>=30){more=true;break;}
-          seen++;
-          setInboxState('원본접수 '+seen+'장 확인 중 · GPS·촬영일 검증 완료 '+verified+'장');
-          try {const r=serverOnly?await sessionRpc('inboxProcess',{id:e.id,md5:e.md5,version:e.version},key):await processInboxPhoto(e,key);if(r.verified!==true)throw Error('처리 결과 확인 실패');if(e.done)already++;else verified++;if(r.hdrReduced===true)hdrReduced++;if(r.cleanup==='trashed')trashed++;else if(r.cleanup==='retained')cleanupRetained++;}
-          catch(err){failed++;if(serverOnly&&err?.status===422)fallbackCount++;reason=err?.message||'확인 실패';}
+          seen++;entries.push(e);
         }
+        const process=async e=>{
+          setInboxState('원본접수 '+seen+'장 · GPS·촬영일 검증 완료 '+verified+'장');
+          // Server uses deterministic reservation, so transient transport failures can retry safely.
+          try {const r=serverOnly?await inboxSafeRead('inboxProcess',{id:e.id,md5:e.md5,version:e.version},key):await processInboxPhoto(e,key);if(r.verified!==true)throw Error('처리 결과 확인 실패');if(e.done)already++;else verified++;if(r.hdrReduced===true)hdrReduced++;if(r.cleanup==='trashed')trashed++;else if(r.cleanup==='retained')cleanupRetained++;}
+          catch(err){failed++;if(serverOnly&&err?.status===422)fallbackCount++;reason=err?.message||'확인 실패';}
+        };
+        await runPool(entries,serverOnly?2:1,process);
         pageToken=page.nextPageToken||'';
         if(more||pages>=30)break;
       }while(pageToken);
@@ -1122,7 +1140,7 @@
       if(serverOnly&&fallbackCount)summary.push('필요한 경우 브라우저 압축 선택');
       if(more)summary.push('남은 사진은 지금 처리');
       setInboxState(summary.length?'원본접수: '+summary.join(' · '):'대기 사진 없음 · 자동 확인');
-      if(verified&&(layerVisible||(ui&&!ui.panel.hidden)))void syncAll();
+      if((verified||failed)&&(layerVisible||(ui&&!ui.panel.hidden)))void syncAll();
     }catch(e){setInboxState('원본접수 확인 안 됨: '+(e?.message||'오류')+' · 원본 보존');}
     finally {inboxBusy=false;setInboxState(inboxState);}
   }
@@ -1152,7 +1170,7 @@
   }
   async function rpcResponse(action,args={}){
     try{
-      const val=await sessionRpc(action,args);
+      const val=await (['folder','list','meta','media'].includes(action)?inboxSafeRead(action,args,sessionKey):sessionRpc(action,args));
       if(val?.base64 && val.mime){
         const s=atob(val.base64),b=new Uint8Array(s.length);for(let i=0;i<s.length;i++)b[i]=s.charCodeAt(i);
         return new Response(b,{status:200,headers:{'Content-Type':val.mime}});
@@ -2762,7 +2780,7 @@
     // Photo groups section
     if (fPhotos.length) {
       el('div', { className: 'gp-label', style: 'margin-top:4px', text: '사진 기록 (' + fPhotos.length + '장 · ' + currentGroups.length + '그룹)' }, ui.list);
-      for (const g of currentGroups.slice(0, listLimit)) {
+      for (const g of orderPhotoGroupsNewestFirst(currentGroups).slice(0, listLimit)) {
         const row = el('div', {
           className: 'gp-list-row',
           onclick: () => {
