@@ -112,7 +112,7 @@ var GisPhotoCodec = (function(){
     if(z.mpf.length)checkMpf(b,z.mpf[0]);
     return secondEnd;
   }
-  const staticSefTags=new Map([[0x0a01,'Image_UTC_Data'],[0x0aa1,'MCC_Data'],[0x0cc1,'Color_Display_P3'],[0x0cd2,'Photo_HDR_Info'],[0x0c61,'Camera_Capture_Mode_Info'],[0x0d21,'Camera_Scene_Info']]);
+  const staticSefTags=new Map([[0x0a01,'Image_UTC_Data'],[0x0aa1,'MCC_Data'],[0x0cc1,'Color_Display_P3'],[0x0cd2,'Photo_HDR_Info'],[0x0c61,'Camera_Capture_Mode_Info'],[0x0d21,'Camera_Scene_Info'],[0x0ce1,'Gallery_DC_Data']]);
   function staticFrame(b){
     const end=primaryEnd(b);
     let bodyEnd=end,hdr=false;
@@ -125,9 +125,9 @@ var GisPhotoCodec = (function(){
     const v=new DataView(tail.buffer,tail.byteOffset,tail.byteLength);
     const dirLen=v.getUint32(n-8,true);
     const dir=n-8-dirLen;
-    check(dir>=8&&dirLen>=24&&dirLen<=84&&ascii(tail.subarray(dir,dir+4))==='SEFH','invalid SEF directory');
+    check(dir>=8&&dirLen>=24&&dirLen<=96&&ascii(tail.subarray(dir,dir+4))==='SEFH','invalid SEF directory');
     const version=v.getUint32(dir+4,true),count=v.getUint32(dir+8,true);
-    check(version>=101&&version<=107&&count>=1&&count<=6&&dirLen===12+12*count,'unsupported SEF version/count');
+    check(version>=101&&version<=107&&count>=1&&count<=7&&dirLen===12+12*count,'unsupported SEF version/count');
     const intervals=[],types=new Set();
     for(let i=0;i<count;i++){
       const d=dir+12+i*12,type=v.getUint16(d+2,true),prefix=v.getUint16(d,true),offset=v.getUint32(d+4,true),size=v.getUint32(d+8,true);
@@ -142,6 +142,7 @@ var GisPhotoCodec = (function(){
       // Only known still-image properties. Timestamp/country code are decimal data.
       // Some newer devices store short binary numeric flags for the other names.
       if(type===0x0a01||type===0x0aa1||type===0x0d21)check(/^\d+\0?$/.test(ascii(data)),'invalid SEF time or country value');
+      if(type===0x0ce1)check(/^\d+(?:,\d+){9};\d+(?:\.\d+)?;\d+(?:\.\d+)?$/.test(ascii(data)),'invalid Gallery DC data');
       intervals.push([start,finish]);
     }
     intervals.sort((a,b)=>a[0]-b[0]);let p=0;
