@@ -1,4 +1,4 @@
-// HIGHWAY-GIS FIELD PHOTOS & COORDINATE RECORDS MODULE (v3.9)
+// HIGHWAY-GIS FIELD PHOTOS & COORDINATE RECORDS MODULE (v3.9.1)
 // Independent coordinate-based layer backed by Google Drive API v3:
 // - READ_SCOPE  (drive.readonly): lists & reads existing field photos (originals never modified/deleted).
 // - WRITE_SCOPE (drive.file):     creates new photo files and app-managed gis-field-records.json; never modifies existing photos.
@@ -8,7 +8,7 @@
 (function (root) {
   'use strict';
 
-  const VERSION = 'v3.9-drive-inbox';
+  const VERSION = 'v3.9.1-drive-inbox';
   const CLIENT_ID = '580980978883-famlfm07johm3pui3tfe3u88ohfjpe0p.apps.googleusercontent.com';
   const TARGET_FOLDER_NAME = 'GIS_현장기록';
   const RECORDS_FILENAME = 'gis-field-records.json';
@@ -1112,8 +1112,16 @@
       more=more||!!pageToken;
       if(serverOnly)inboxBrowserNeeded=fallbackCount>0;
       else if(!failed&&!more)inboxBrowserNeeded=false;
-      setInboxState('원본접수: 검증·반영 '+verified+'장 / 이전 처리 '+already+'장 / 보존 '+(failed+skipped)+'장'+
-        (failed&&reason?' ('+reason+')':'')+(serverOnly&&fallbackCount?' · 필요한 경우 [브라우저 압축 (원본 다운로드)] 선택':'')+(more?' · 남은 사진은 다시 열거나 [지금 처리]를 누르세요.':'')+(hdrReduced?' · HDR 보조영상 제외(SDR 사진) '+hdrReduced+'장':'')+(trashed||cleanupRetained?' · 접수 사본 휴지통 '+trashed+'장 / 사본 보존 '+cleanupRetained+'장':' · 원본접수 사본 보존'));
+      const summary=[];
+      if(verified)summary.push('등록 '+verified+'장');
+      if(trashed)summary.push('접수 사본 정리 '+trashed+'장');
+      if(already)summary.push('이전 처리 '+already+'장');
+      if(hdrReduced)summary.push('일반 JPEG 변환 '+hdrReduced+'장');
+      if(failed+skipped)summary.push('원본 보존 '+(failed+skipped)+'장'+(failed&&reason?' ('+reason+')':''));
+      if(cleanupRetained)summary.push('정리 대기 '+cleanupRetained+'장');
+      if(serverOnly&&fallbackCount)summary.push('필요한 경우 브라우저 압축 선택');
+      if(more)summary.push('남은 사진은 지금 처리');
+      setInboxState(summary.length?'원본접수: '+summary.join(' · '):'대기 사진 없음 · 자동 확인');
       if(verified&&(layerVisible||(ui&&!ui.panel.hidden)))void syncAll();
     }catch(e){setInboxState('원본접수 확인 안 됨: '+(e?.message||'오류')+' · 원본 보존');}
     finally {inboxBusy=false;setInboxState(inboxState);}
