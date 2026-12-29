@@ -56,16 +56,27 @@ function open_(p){
   const token=ScriptApp.getOAuthToken(),owner=owner_(token),user=owner_(access);
   if(owner.permissionId!==user.permissionId)return error_(403,'Please use the Google account that owns this photo service');
   folder_(token);
-  PropertiesService.getScriptProperties().setProperty(k,String(Date.now()+SESSION_MS));
-  return ok_({session:true,expiresInDays:180});
+  return pairingLocked_(function(){
+    const props=PropertiesService.getScriptProperties();
+    if(props.getProperty(k)||props.getProperty(pairChild_(k)))return error_(409,'새 기기 세션 키가 필요합니다.');
+    props.setProperty(k,String(Date.now()+SESSION_MS));
+    return ok_({session:true,expiresInDays:180});
+  });
 }
 function authed_(p){
   const k=sessionKey_(p.key);if(!k)return false;
   const props=PropertiesService.getScriptProperties(),until=Number(props.getProperty(k));
-  if(!(until>Date.now())){if(until)props.deleteProperty(k);return false;}
-  // Sliding device session, refresh only once every 30 days.
-  if(until<Date.now()+SESSION_MS-30*86400000)props.setProperty(k,String(Date.now()+SESSION_MS));
-  return true;
+  if(!until)return false;
+  // Common path does not change state. Never refresh a stale read across close/redeem.
+  if(until>=Date.now()+SESSION_MS-30*86400000)return true;
+  const lock=LockService.getScriptLock();
+  if(!lock.tryLock(3000))return Number(props.getProperty(k))>Date.now();
+  try{
+    const fresh=Number(props.getProperty(k)),now=Date.now();
+    if(!(fresh>now)){if(fresh){props.deleteProperty(k);props.deleteProperty(pairChild_(k));}return false;}
+    if(fresh<now+SESSION_MS-30*86400000)props.setProperty(k,String(now+SESSION_MS));
+    return true;
+  }finally{lock.releaseLock();}
 }
 function list_(p,token,folder){
   const records=p.kind==='records';
@@ -89,10 +100,65 @@ function multipart_(meta,bytes,mime,token){
   const tail=Utilities.newBlob('\r\n--'+b+'--\r\n').getBytes();
   return result_(request_(url_(UP,{uploadType:'multipart',supportsAllDrives:true,fields:'id,name,parents,size,modifiedTime'}),token,'post',head.concat(bytes,tail),'multipart/related; boundary='+b));
 }
+// Pair two user-controlled devices without carrying Google credentials into a WebView.
+// A source key must come from direct owner login. Codes live <=5 min in script cache;
+// cache eviction deliberately makes a code unusable. Only hashes reach script storage.
+const PAIR_TTL_SEC=300;
+function pairingLocked_(fn){
+  const lock=LockService.getScriptLock();
+  if(!lock.tryLock(3000))return error_(409,'기기 연결 처리 중입니다. 다시 눌러 주세요.');
+  try{return fn();}finally{lock.releaseLock();}
+}
+function pairChild_(sessionProperty){return 'GIS_PAIR_CHILD_'+sessionProperty;}
+function pairHead_(sessionProperty){return 'GIS_PAIR_HEAD_'+sessionProperty;}
+function pairSlot_(code){return 'GIS_PAIR_CODE_'+sha_(code);}
+function createPair_(p){
+  if(!authed_(p))return error_(401,'기존 소유자 세션에서 연결 코드를 만들어 주세요.');
+  if(typeof p.code!=='string'||!/^[0-9a-f]{32}$/.test(p.code))return error_(400,'연결 코드 형식이 올바르지 않습니다.');
+  return pairingLocked_(function(){
+    const ownerSession=sessionKey_(p.key),props=PropertiesService.getScriptProperties();
+    if(!(Number(props.getProperty(ownerSession))>Date.now())||props.getProperty(pairChild_(ownerSession)))
+      return error_(403,'Google로 직접 연결한 소유자 기기에서만 코드를 만들 수 있습니다.');
+    const cache=CacheService.getScriptCache(),head=pairHead_(ownerSession),slot=pairSlot_(p.code);
+    if(cache.get(slot))return error_(409,'새 연결 코드를 만들어 주세요.');
+    const old=cache.get(head);if(old)cache.remove(old);
+    const expiresAt=Date.now()+PAIR_TTL_SEC*1000;
+    cache.put(slot,JSON.stringify({source:ownerSession,expiresAt:expiresAt}),PAIR_TTL_SEC);
+    cache.put(head,slot,PAIR_TTL_SEC);
+    return ok_({expiresAt:expiresAt});
+  });
+}
+function redeemPair_(p){
+  const key=sessionKey_(p.key);
+  if(!key||typeof p.code!=='string'||!/^[0-9a-f]{32}$/.test(p.code))return error_(400,'연결 코드 형식이 올바르지 않습니다.');
+  return pairingLocked_(function(){
+    const props=PropertiesService.getScriptProperties(),cache=CacheService.getScriptCache(),slot=pairSlot_(p.code);
+    const grant=JSON.parse(cache.get(slot)||'null');
+    if(!grant||!(Number(grant.expiresAt)>Date.now())||cache.get(pairHead_(grant.source))!==slot||
+       !(Number(props.getProperty(grant.source))>Date.now())||props.getProperty(pairChild_(grant.source)))
+      return error_(401,'연결 코드가 만료되었거나 사용할 수 없습니다. 기존 브라우저에서 다시 만들어 주세요.');
+    if(props.getProperty(key))return error_(409,'이미 등록된 기기입니다.');
+    cache.remove(slot);cache.remove(pairHead_(grant.source)); // consume before issuing
+    const values={};values[pairChild_(key)]='1';values[key]=String(Date.now()+SESSION_MS);
+    props.setProperties(values,false);
+    return ok_({session:true,expiresInDays:180});
+  });
+}
+function closePhotoSession_(p){
+  return pairingLocked_(function(){
+    const props=PropertiesService.getScriptProperties(),key=sessionKey_(p.key);
+    props.deleteProperty(key);props.deleteProperty(pairChild_(key));
+    const cache=CacheService.getScriptCache(),head=pairHead_(key),old=cache.get(head);
+    cache.remove(head);if(old)cache.remove(old);
+    return ok_({closed:true});
+  });
+}
 function main_(p){
   if(p.action==='open')return open_(p);
+  if(p.action==='pairCreate')return createPair_(p);
+  if(p.action==='pairRedeem')return redeemPair_(p);
   if(!authed_(p))return error_(401,'Device session expired or revoked');
-  if(p.action==='close'){PropertiesService.getScriptProperties().deleteProperty(sessionKey_(p.key));return ok_({closed:true});}
+  if(p.action==='close')return closePhotoSession_(p);
   const token=ScriptApp.getOAuthToken(),folder=folder_(token);
   if(p.action==='check')return ok_({session:true,folderName:FOLDER_NAME});
   if(p.action==='folder')return ok_({files:[folder]});
@@ -132,7 +198,7 @@ function main_(p){
   }
   return error_(400,'Unknown operation');
 }
-function doGet(){return output_({service:'GIS photo session',version:1,privateOperations:'session required'});}
+function doGet(){return output_({service:'GIS photo session',version:2,pairing:'single-use',privateOperations:'session required'});}
 function doPost(e){
   try{
     const raw=e?.postData?.contents;
