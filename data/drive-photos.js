@@ -1,4 +1,4 @@
-// HIGHWAY-GIS FIELD PHOTOS & COORDINATE RECORDS MODULE (v3.6)
+// HIGHWAY-GIS FIELD PHOTOS & COORDINATE RECORDS MODULE (v3.7)
 // Independent coordinate-based layer backed by Google Drive API v3:
 // - READ_SCOPE  (drive.readonly): lists & reads existing field photos (originals never modified/deleted).
 // - WRITE_SCOPE (drive.file):     creates new photo files and app-managed gis-field-records.json; never modifies existing photos.
@@ -8,7 +8,7 @@
 (function (root) {
   'use strict';
 
-  const VERSION = 'v3.6-original-file-picker';
+  const VERSION = 'v3.7-native-pairing';
   const CLIENT_ID = '580980978883-famlfm07johm3pui3tfe3u88ohfjpe0p.apps.googleusercontent.com';
   const TARGET_FOLDER_NAME = 'GIS_현장기록';
   const RECORDS_FILENAME = 'gis-field-records.json';
@@ -932,15 +932,78 @@
     })();
     return sessionInit;
   }
-  async function sessionRpc(action,args={},key=sessionKey){
+  async function sessionRpc(action,args={},key=sessionKey,signal=undefined){
     if(!sessionEndpoint)throw new Error('세션 서버 미연결');
-    const r=await fetch(sessionEndpoint,{method:'POST',headers:{'Content-Type':'text/plain;charset=UTF-8'},credentials:'omit',referrerPolicy:'no-referrer',cache:'no-store',body:JSON.stringify({...args,action,key})});
+    const r=await fetch(sessionEndpoint,{method:'POST',headers:{'Content-Type':'text/plain;charset=UTF-8'},credentials:'omit',referrerPolicy:'no-referrer',cache:'no-store',signal,body:JSON.stringify({...args,action,key})});
     if(!r.ok)throw new Error('세션 서버 접속 실패 (HTTP '+r.status+')');
     const data=await r.json();
     if(!data.ok){
       const e=new Error(data.error?.message||'세션 요청 실패');e.status=data.status||500;throw e;
     }
     return data.data;
+  }
+  function isGisAndroid(){return /(?:^|\s)HighwayGISAndroid\/[0-9]/.test(root.navigator?.userAgent||'');}
+  async function pairingRpc(action,args,key){
+    const controller=new AbortController(),timer=root.setTimeout(()=>controller.abort(),45000);
+    try{return await sessionRpc(action,args,key,controller.signal);}
+    catch(e){if(e?.name==='AbortError')throw new Error('기기 연결 서버의 응답이 늦습니다. 잠시 뒤 다시 시도해 주세요.');throw e;}
+    finally{root.clearTimeout(timer);}
+  }
+  // Explicitly opt-in UI. Temporary code is neither persisted nor put in a URL.
+  function makePairingPanel(parent){
+    const card=el('details',{className:'gp-card'},parent);
+    el('summary',{text:'앱 연결'},card);
+    const hint=el('div',{className:'gp-meta'},card);
+    const create=el('button',{type:'button',className:'gp-btn',text:'앱 연결 코드 만들기',hidden:true},card);
+    const share=el('input',{type:'text',className:'gp-input',readonly:true,hidden:true,autocomplete:'off','aria-label':'5분간 유효한 일회용 연결 코드'},card);
+    const paste=el('input',{type:'password',className:'gp-input',placeholder:'기존 브라우저에서 만든 코드',autocomplete:'off',spellcheck:'false','aria-label':'연결 코드'},card);
+    const enter=el('button',{type:'button',className:'gp-btn',text:'연결 코드 입력'},card);
+    const status=el('div',{className:'gp-meta',role:'status','aria-live':'polite'},card);
+    let timer=0,busy=false,epoch=0;
+    function clear(){++epoch;root.clearTimeout(timer);share.value='';share.hidden=true;paste.value='';status.textContent='';}
+    function refresh(){
+      create.hidden=!sessionReady||isGisAndroid();enter.hidden=paste.hidden=connected();
+      hint.textContent=sessionReady?(isGisAndroid()?'이 기기가 연결되어 있습니다.':'본인 기기에만 코드를 입력하세요. 누구에게도 코드를 보내지 마세요. 연결 해제는 현재 기기에만 적용됩니다.'):
+        '먼저 평소 쓰는 브라우저의 GIS 현장사진에서 앱 연결 → 앱 연결 코드 만들기를 누르세요. 여기 입력하면 같은 사진 폴더에 연결됩니다.';
+      if(!sessionReady&&!share.hidden)clear();
+    }
+    card.addEventListener('toggle',()=>{if(!card.open)clear();});
+    root.addEventListener('pagehide',clear);
+    share.onclick=()=>share.select();
+    create.onclick=async()=>{
+      if(busy||!sessionReady||isGisAndroid())return;
+      clear();const start=epoch;busy=true;create.disabled=true;
+      try{
+        const code=newSessionKey().slice(0,32);
+        const result=await pairingRpc('pairCreate',{code});
+        if(epoch!==start||!sessionReady||!card.open)return;
+        if(!Number.isFinite(result?.expiresAt))throw new Error('세션 서버를 업데이트해 주세요.');
+        share.hidden=false;share.value=code.match(/.{4}/g).join('-');share.select();
+        status.textContent='코드를 복사한 뒤 본인 기기의 GIS에 입력하세요. 5분 뒤 만료되며 한 번만 쓸 수 있습니다.';
+        timer=root.setTimeout(clear,300000);
+      }catch(e){if(epoch===start)status.textContent=e?.message||'코드를 만들지 못했습니다.';}
+      finally{busy=false;create.disabled=false;}
+    };
+    enter.onclick=async()=>{
+      if(busy||connected())return;
+      const code=paste.value.trim().replace(/-/g,'').toLowerCase();
+      if(!/^[0-9a-f]{32}$/.test(code)){status.textContent='기존 브라우저에서 만든 연결 코드 전체를 붙여넣으세요.';return;}
+      busy=true;enter.disabled=true;paste.value='';
+      try{
+        if(sessionRestore)await sessionRestore;
+        if(connected()){status.textContent='이 기기는 이미 연결되어 있습니다.';return;}
+        if(!await sessionConfig())throw new Error('세션 서버 미연결');
+        const key=newSessionKey();
+        try{await pairingRpc('pairRedeem',{code},key);}
+        catch(e){if(e?.status)throw e;try{await pairingRpc('check',{},key);}catch{throw e;}}
+        setSessionConnected(key);clear();refresh();status.textContent='이 기기를 연결했습니다.';
+        setStatus('Google Drive 연결됨 · 이 기기에서 다음부터 자동 로그인','ok');
+        if(layerVisible)void syncAll();
+      }catch(e){status.textContent=e?.message||'기기 연결 실패';}
+      finally{busy=false;enter.disabled=false;}
+    };
+    refresh();
+    return {refresh,open:()=>{card.open=true;refresh();if(!connected())paste.focus();}};
   }
   function clearPersistentSession(){
     sessionReady=false;sessionKey='';saveSessionKey('');
@@ -957,8 +1020,8 @@
   async function restoreSessionOnce(){
     if(!await sessionConfig())return false;
     const key=loadSessionKey();if(!key)return false;
-    try{await sessionRpc('check',{},key);setSessionConnected(key);setStatus('Google Drive 로그인 유지됨 · 동기화 준비','ok');return true;}
-    catch(e){if(e.status===401)clearPersistentSession();else setStatus('저장된 Drive 세션 확인 실패 · 다시 시도해 주세요','warn');return false;}
+    try{await sessionRpc('check',{},key);if(loadSessionKey()!==key)return false;setSessionConnected(key);setStatus('Google Drive 로그인 유지됨 · 동기화 준비','ok');return true;}
+    catch(e){if(loadSessionKey()!==key)return false;if(e.status===401)clearPersistentSession();else setStatus('저장된 Drive 세션 확인 실패 · 다시 시도해 주세요','warn');return false;}
   }
   async function establishPersistentSession(accessToken){
     if(!accessToken||sessionReady||!await sessionConfig())return false;
@@ -1107,7 +1170,16 @@
 
   function disconnect(reason, keepHint) {
     const prevToken = token;
-    if(sessionReady || sessionKey){const key=sessionKey;void sessionRpc('close',{},key).catch(()=>{});clearPersistentSession();}
+    if(sessionReady || sessionKey){
+      const key=sessionKey;
+      void pairingRpc('close',{},key).catch(async first=>{
+        if(first?.status===401)return;
+        try{await pairingRpc('close',{},key);}catch(last){
+          if(last?.status!==401&&!connected())setStatus('이 기기에서는 로그아웃했습니다. 서버의 세션 해제는 확인하지 못했습니다.','warn');
+        }
+      });
+      clearPersistentSession();
+    }
     clearRefreshTimer();
     cancelPickMode();
     syncAbort++;
@@ -1211,6 +1283,7 @@
   }
 
   function requestAuth(silentPreferred, forceConsent) {
+    if(isGisAndroid()){if(!silentPreferred){openPanel();ui?.pairing?.open();setStatus('앱 연결 코드를 입력해 주세요.','warn');}return;}
     if (authPending) return;
     authPending = true;
     setStatus(silentPreferred ? 'Google 인증 확인 중...' : 'Google 계정 승인 대기 중...');
@@ -1668,6 +1741,7 @@
     ui.gpsWarning.hidden=!gpsNeedsApproval()||checkingUploads;
     ui.uploadPick.disabled=uploading||checkingUploads;
     ui.galleryPick.disabled=uploading||checkingUploads;
+    if(ui.cameraPick)ui.cameraPick.disabled=uploading||checkingUploads;
     ui.zipPick.disabled=uploading||checkingUploads;
     ui.uploadClear.disabled=uploading||checkingUploads;
     ui.btnDisconnect.disabled=uploading;
@@ -2610,7 +2684,8 @@
     if (!ui) return;
     const isConn = connected();
     const needWrite = isConn && !hasWriteScope();
-    ui.btnAuth.hidden = isConn && !needsUserApproval && !needWrite;
+    ui.btnAuth.hidden = isGisAndroid() || (isConn && !needsUserApproval && !needWrite);
+    ui.pairing?.refresh();
     ui.btnAuth.textContent = needWrite ? '저장 권한 승인' : (isConn ? '계정 변경' : 'Google 승인');
     ui.btnSync.disabled = uploading || syncing || authPending || !isConn;
     if(ui.uploadGo) ui.uploadGo.disabled = uploadBlocked();
@@ -2640,22 +2715,26 @@
     }, topBar);
     const btnDisconnect = el('button', { type: 'button', className: 'gp-btn danger', text: '연결 해제', onclick: () => disconnect() }, topBar);
 
+    const pairing=makePairingPanel(body);
+
     // Mobile-friendly multi-select; upload starts only on the explicit Drive upload button.
     const uploadCard = el('div', {className:'gp-card'}, body);
     el('strong', {text:'📷 현장사진 업로드'}, uploadCard);
     el('div', {className:'gp-meta',text:'저장 폴더: GIS_현장기록 · JPEG 약 100KB 목표 자동 압축 · GPS/촬영일 보존'},uploadCard);
     // Both images and ZIPs are supported here; standard mixed file selection also lets
     // Android offer its general Documents/Recent UI instead of the image-only picker.
-    const uploadInput=el('input',{type:'file',accept:'image/*,application/zip,application/x-zip-compressed,.zip,.heic,.heif',multiple:true,hidden:true,'aria-label':'원본 파일 선택'},uploadCard);
+    const uploadInput=el('input',{type:'file',accept:isGisAndroid()?'image/*,.heic,.heif':'image/*,application/zip,application/x-zip-compressed,.zip,.heic,.heif',multiple:true,hidden:true,'aria-label':'원본 파일 선택'},uploadCard);
     const galleryInput=el('input',{type:'file',accept:'image/*,.heic,.heif',multiple:true,hidden:true,'aria-label':'갤러리 사진 선택'},uploadCard);
-    el('div',{className:'gp-meta',text:'안드로이드: 원본 파일 선택 → 시스템 파일 선택 창의 최근에서 바로 선택 (갤러리/내 파일로 다시 이동하지 않기). GPS 확인됨을 먼저 확인하세요.'},uploadCard);
+    el('div',{className:'gp-meta',text:isGisAndroid()?'현장 GIS 앱: 원본 파일 선택 → 사진 및 미디어 위치 접근 허용 → GPS 원본 사진 선택. 사진 GPS 확인 후 압축·업로드합니다.':'안드로이드: 브라우저에서 기존 사진의 GPS가 제거될 수 있습니다. 현장에서 촬영 버튼은 새 사진 전용이며 GPS 사전 검사 후 업로드합니다.'},uploadCard);
     const zipInput=el('input',{type:'file',accept:'.zip,application/zip,application/x-zip-compressed',hidden:true,'aria-label':'원본 ZIP 파일 선택'},uploadCard);
+    const cameraInput=el('input',{type:'file',accept:'image/*',capture:'environment',hidden:true,'aria-label':'현장 즉시 촬영 파일'},uploadCard);
     const uploadRow=el('div',{className:'gp-row'},uploadCard);
     const uploadPick=el('button',{type:'button',className:'gp-btn primary',text:'원본 파일 선택',onclick:()=>uploadInput.click()},uploadRow);
-    const galleryPick=el('button',{type:'button',className:'gp-btn',text:'갤러리 선택',onclick:()=>galleryInput.click()},uploadRow);
+    const galleryPick=el('button',{type:'button',className:'gp-btn',text:'갤러리 선택',hidden:isGisAndroid(),onclick:()=>galleryInput.click()},uploadRow);
+    const cameraPick=el('button',{type:'button',className:'gp-btn',text:'현장에서 촬영',hidden:isGisAndroid(),onclick:()=>cameraInput.click()},uploadRow);
     const zipPick=el('button',{type:'button',className:'gp-btn',text:'원본 ZIP 선택',onclick:()=>zipInput.click()},uploadRow);
     const uploadGo=el('button',{type:'button',className:'gp-btn primary',text:'Drive 업로드',disabled:true,onclick:()=>void uploadSelectedPhotos()},uploadRow);
-    const uploadClear=el('button',{type:'button',className:'gp-btn',text:'선택 초기화',onclick:()=>{uploadQueue=[];uploadFolderId='';uploadInput.value='';galleryInput.value='';zipInput.value='';if(ui)ui.allowMissingGps.checked=false;renderUploadQueue();}},uploadRow);
+    const uploadClear=el('button',{type:'button',className:'gp-btn',text:'선택 초기화',onclick:()=>{uploadQueue=[];uploadFolderId='';uploadInput.value='';galleryInput.value='';zipInput.value='';cameraInput.value='';if(ui)ui.allowMissingGps.checked=false;renderUploadQueue();}},uploadRow);
     const gpsWarning=el('div',{className:'gp-card',hidden:true},uploadCard);
     el('div',{className:'gp-meta',text:'선택 단계에서 휴대폰이 GPS를 제거할 수 있습니다. 원본 파일 선택의 최근 화면에서 다시 선택해 보세요. 그래도 안 되면 원본 ZIP 선택을 사용하세요. 위치를 임의로 만들지 않습니다.'},gpsWarning);
     const missingLabel=el('label',{className:'gp-row'},gpsWarning);
@@ -2685,6 +2764,9 @@
     galleryInput.addEventListener('change',()=>{
       const files=Array.from(galleryInput.files||[]);galleryInput.value='';
       if(files.length)void setUploadFiles(files);
+    });
+    cameraInput.addEventListener('change',()=>{
+      const files=Array.from(cameraInput.files||[]);cameraInput.value='';if(files.length)void setUploadFiles(files);
     });
     zipInput.addEventListener('change',async()=>{
       if(uploading||checkingUploads)return;
@@ -2755,9 +2837,9 @@
     });
 
     ui = {
-      panel, status, btnAdd, btnSync, btnAuth, btnDisconnect,
+      panel, status, btnAdd, btnSync, btnAuth, btnDisconnect, pairing,
       searchSection, stats, detail, list,
-      uploadInput, uploadPick, galleryInput, galleryPick, zipPick, uploadGo, uploadClear, uploadStatus, uploadList, gpsWarning, allowMissingGps,
+      uploadInput, uploadPick, galleryInput, galleryPick, cameraInput, cameraPick, zipPick, uploadGo, uploadClear, uploadStatus, uploadList, gpsWarning, allowMissingGps,
       lightbox, lbTitle, lbStatus, lbImg, lbMeta, lbPrev, lbNext
     };
     updatePanelHeader();
@@ -2816,7 +2898,7 @@
     // Restore the owner-scoped device session without any Google popup.
     void restorePersistentSession().then(restored=>{if(restored && layerVisible)void syncAll();});
     // Quietly preload GIS SDK (no popup, no auth) so checkbox click triggers OAuth synchronously.
-    loadSdk().then(() => { try { ensureTokenClient(); } catch {} }).catch(() => {});
+    if(!isGisAndroid())loadSdk().then(() => { try { ensureTokenClient(); } catch {} }).catch(() => {});
 
     document.addEventListener('visibilitychange', () => {
       if (document.visibilityState === 'visible' && layerVisible && !connected() && hasAuthHint() && !authPending) {
