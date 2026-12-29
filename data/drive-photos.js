@@ -1,4 +1,4 @@
-// HIGHWAY-GIS FIELD PHOTOS & COORDINATE RECORDS MODULE (v3.8)
+// HIGHWAY-GIS FIELD PHOTOS & COORDINATE RECORDS MODULE (v3.9)
 // Independent coordinate-based layer backed by Google Drive API v3:
 // - READ_SCOPE  (drive.readonly): lists & reads existing field photos (originals never modified/deleted).
 // - WRITE_SCOPE (drive.file):     creates new photo files and app-managed gis-field-records.json; never modifies existing photos.
@@ -8,7 +8,7 @@
 (function (root) {
   'use strict';
 
-  const VERSION = 'v3.8-web-photo';
+  const VERSION = 'v3.9-drive-inbox';
   const CLIENT_ID = '580980978883-famlfm07johm3pui3tfe3u88ohfjpe0p.apps.googleusercontent.com';
   const TARGET_FOLDER_NAME = 'GIS_현장기록';
   const RECORDS_FILENAME = 'gis-field-records.json';
@@ -1008,10 +1008,120 @@
   function clearPersistentSession(){
     sessionReady=false;sessionKey='';saveSessionKey('');
   }
+
+  // Owner-pinned Drive inbox avoids the Android photo picker entirely. No original
+  // is renamed, overwritten or deleted. Only a verified compressed result is published.
+  const INBOX_LIMIT=100*1024,INBOX_SOURCE_LIMIT=16*1024*1024;
+  let inboxBusy=false,inboxLastCheck=0,inboxState='삼성 내 파일에서 복사한 JPEG를 자동 처리합니다.';
+  let inboxStatusEl=null,inboxRunEl=null,inboxBrowserEl=null,legacyUploadDetails=null;
+  function setInboxState(message){
+    inboxState=message;
+    if(inboxStatusEl)inboxStatusEl.textContent=message;
+    if(inboxRunEl)inboxRunEl.disabled=inboxBusy;
+    if(inboxBrowserEl)inboxBrowserEl.disabled=inboxBusy;
+  }
+  async function inboxHash(buffer){
+    const raw=await root.crypto.subtle.digest('SHA-256',buffer);
+    return Array.from(new Uint8Array(raw),v=>v.toString(16).padStart(2,'0')).join('');
+  }
+  async function decodeInboxMedia(value,max){
+    if(value?.mime!=='image/jpeg'||typeof value.base64!=='string'||value.base64.length>Math.ceil(max*4/3)+4||
+      !Number.isSafeInteger(value.size)||value.size<4||value.size>max||!/^[0-9a-f]{64}$/.test(value.sha||''))throw Error('사진 응답 확인 실패');
+    const raw=atob(value.base64),bytes=new Uint8Array(raw.length);
+    for(let i=0;i<raw.length;i++)bytes[i]=raw.charCodeAt(i);
+    if(bytes.length!==value.size||await inboxHash(bytes.buffer)!==value.sha)throw Error('다운로드 원본/결과의 내용 확인 실패');
+    return bytes;
+  }
+  function requireInboxCapture(buffer){
+    const c=captureMetadata(buffer);
+    if(!c.jpeg||c.jpeg.unsafe||c.exif.notes?.length||!isValidPos(c.exif.gps)||!c.exif.dateTimeOriginal)throw Error('GPS·촬영일 원본 확인 불가');
+    return c;
+  }
+  function validateInboxResult(source,result){
+    const c=requireInboxCapture(result);
+    if(!sameCaptureExif(source.exif,c.exif)||JSON.stringify(source.fields)!==JSON.stringify(c.fields))throw Error('GPS·촬영 시각/고도 검증 실패');
+  }
+  async function processInboxPhoto(entry,key){
+    const args={id:entry.id,md5:entry.md5,version:entry.version};
+    const call=(action,extra={})=>{
+      if(!sessionReady||key!==sessionKey)throw Error('Drive 연결 종료');
+      return sessionRpc(action,{...args,...extra},key);
+    };
+    const raw=await call('inboxMedia');
+    const bytes=await decodeInboxMedia(raw,INBOX_SOURCE_LIMIT);
+    if(Number(entry.size)!==bytes.length)throw Error('원본 사진 크기 변경');
+    const source=requireInboxCapture(bytes.buffer);
+    const sourceSha=raw.sha;
+    let result;
+    if(!entry.done){
+      const file=new File([bytes],entry.name,{type:'image/jpeg'});
+      const prepared=await compressFieldPhoto(file);
+      if(prepared.mime!=='image/jpeg'||prepared.blob.size>INBOX_LIMIT||prepared.blob.size<4)throw Error('원본 유지: 100KB 목표로 안전한 압축 불가');
+      let blob=prepared.blob;
+      // Only the owner backend's validated static SEF trailer may be restored to
+      // a bare JPEG from the browser compressor. Never append arbitrary suffix bytes.
+      if(raw.trailer){
+        if(typeof raw.trailer!=='string'||raw.trailer.length>Math.ceil(INBOX_LIMIT*4/3)+4)throw Error('삼성 촬영정보 추가데이터 확인 실패');
+        const trailer=Uint8Array.from(atob(raw.trailer),c=>c.charCodeAt(0));
+        const data=new Uint8Array(await blob.arrayBuffer());
+        const hasTrailer=data.length>=trailer.length&&trailer.every((b,i)=>b===data[data.length-trailer.length+i]);
+        if(!hasTrailer){
+          if(data[data.length-2]!==255||data[data.length-1]!==217||data.length+trailer.length>INBOX_LIMIT)throw Error('삼성 촬영정보 보존 후 100KB 목표 초과 · 원본 보존');
+          blob=new Blob([data,trailer],{type:'image/jpeg'});
+        }
+      }
+      validateInboxResult(source,await blob.arrayBuffer());
+      result=await call('inboxPut',{sourceSha,base64:await blobBase64(blob)});
+    }
+    const downloaded=await call('inboxResult',{sourceSha});
+    const verified=await decodeInboxMedia(downloaded,INBOX_LIMIT);
+    if(result&&(downloaded.sha!==result.sha||verified.length!==result.size))throw Error('저장 결과 확인 실패');
+    // The downloaded bytes, not just local canvas output or Drive's indexed fields, must match.
+    validateInboxResult(source,verified.buffer);
+    const published=await call('inboxPublish',{sourceSha,sha:downloaded.sha});
+    if(published.verified!==true||published.size!==verified.length)throw Error('GIS 적용 확인 실패');
+    return published;
+  }
+  function maybeRunInbox(){
+    if(!sessionReady||inboxBusy||document.visibilityState!=='visible'||Date.now()-inboxLastCheck<15000)return;
+    void runInbox();
+  }
+  async function runInbox(manual=false,mode='auto'){
+    const serverOnly=mode!=='browser';
+    if(inboxBusy||(!manual&&!sessionReady))return;
+    inboxBusy=true;inboxLastCheck=Date.now();setInboxState(serverOnly?'Drive 서버에서 원본접수 확인 중...':'브라우저에서 원본접수 확인 중...');
+    let verified=0,already=0,failed=0,skipped=0,seen=0,more=false,pages=0,reason='',trashed=0,cleanupRetained=0,hdrReduced=0;
+    try{
+      if(!sessionReady&&!await restorePersistentSession())throw Error('Google 승인/로그인 유지가 필요합니다.');
+      const key=sessionKey;let pageToken='';
+      do {
+        if(!sessionReady||key!==sessionKey)throw Error('Drive 연결 종료');
+        const page=await sessionRpc('inboxList',{pageToken},key);pages++;
+        for(const e of page.files||[]){
+          if(!e.eligible){skipped++;continue;}
+          if(e.done&&!e.cleanupPending){already++;continue;}
+          if(seen>=30){more=true;break;}
+          seen++;
+          setInboxState('원본접수 '+seen+'장 확인 중 · GPS·촬영일 검증 완료 '+verified+'장');
+          try {const r=serverOnly?await sessionRpc('inboxProcess',{id:e.id,md5:e.md5,version:e.version},key):await processInboxPhoto(e,key);if(r.verified!==true)throw Error('처리 결과 확인 실패');if(e.done)already++;else verified++;if(r.hdrReduced===true)hdrReduced++;if(r.cleanup==='trashed')trashed++;else if(r.cleanup==='retained')cleanupRetained++;}
+          catch(err){failed++;reason=err?.message||'확인 실패';}
+        }
+        pageToken=page.nextPageToken||'';
+        if(more||pages>=30)break;
+      }while(pageToken);
+      more=more||!!pageToken;
+      setInboxState('원본접수: 검증·반영 '+verified+'장 / 이전 처리 '+already+'장 / 보존 '+(failed+skipped)+'장'+
+        (failed&&reason?' ('+reason+')':'')+(serverOnly&&failed?' · 필요한 경우 [다른 업로드 방법] → [브라우저 압축 (원본 다운로드)] 선택':'')+(more?' · 남은 사진은 다시 열거나 [지금 처리]를 누르세요.':'')+(hdrReduced?' · HDR 보조영상 제외(SDR 사진) '+hdrReduced+'장':'')+(trashed||cleanupRetained?' · 접수 사본 휴지통 '+trashed+'장 / 사본 보존 '+cleanupRetained+'장':' · 원본접수 사본 보존'));
+      if(verified&&(layerVisible||(ui&&!ui.panel.hidden)))void syncAll();
+    }catch(e){setInboxState('원본접수 확인 안 됨: '+(e?.message||'오류')+' · 원본 보존');}
+    finally {inboxBusy=false;setInboxState(inboxState);}
+  }
+
   function setSessionConnected(key){
     sessionKey=key;sessionReady=true;saveSessionKey(key);
     grantedScopeStr=FULL_SCOPE;expiresAt=0;needsUserApproval=false;setAuthHint(true);clearRefreshTimer();
     if(ui)updatePanelHeader();
+    maybeRunInbox();
   }
   function restorePersistentSession(){
     if(sessionRestore)return sessionRestore;
@@ -2720,16 +2830,33 @@
 
     // Mobile-friendly multi-select; upload starts only on the explicit Drive upload button.
     const uploadCard = el('div', {className:'gp-card'}, body);
-    el('strong', {text:'📷 현장사진 업로드'}, uploadCard);
-    el('div', {className:'gp-meta',text:'저장 폴더: GIS_현장기록 · JPEG 약 100KB 목표 자동 압축 · GPS/촬영일 보존'},uploadCard);
+    const webApp=!isGisAndroid();
+    if(!webApp){
+      el('strong', {text:'📷 현장사진 업로드'}, uploadCard);
+      el('div', {className:'gp-meta',text:'저장 폴더: GIS_현장기록 · JPEG 약 100KB 목표 자동 압축 · GPS/촬영일 보존'},uploadCard);
+    }
+    el('strong', {text:webApp?'📷 현장사진 원본접수':'Drive 원본접수'}, uploadCard);
+    el('div',{className:'gp-meta',text:'삼성 내 파일 → DCIM/Camera → 복사 → Google Drive → GIS_현장기록/원본접수. GIS를 열면 서버에서 GPS·촬영일을 보존하며 100KB 이하로 자동 등록합니다.'},uploadCard);
+    inboxRunEl=el('button',{type:'button',className:webApp?'gp-btn primary':'gp-btn',text:'지금 처리',onclick:()=>void runInbox(true)},uploadCard);
+    inboxStatusEl=el('div',{className:'gp-meta',role:'status','aria-live':'polite'},uploadCard);
+    const legacyUploadCard=webApp?el('details',{className:'gp-card'},uploadCard):uploadCard;
+    if(webApp){
+      legacyUploadDetails=legacyUploadCard;
+      el('summary',{text:'다른 업로드 방법'},legacyUploadCard);
+      inboxBrowserEl=el('button',{type:'button',className:'gp-btn',text:'브라우저 압축 (원본 다운로드)',onclick:()=>void runInbox(true,'browser')},legacyUploadCard);
+      el('div',{className:'gp-meta',text:'서버가 지원하지 않는 JPEG만 필요시 브라우저에서 원본을 다운로드해 처리합니다. 모바일 데이터와 배터리를 더 사용합니다.'},legacyUploadCard);
+    }else{
+      inboxBrowserEl=el('button',{type:'button',className:'gp-btn',text:'브라우저 압축 (원본 다운로드)',onclick:()=>void runInbox(true,'browser')},legacyUploadCard);
+    }
+    setInboxState(inboxState);
     // Both images and ZIPs are supported here; standard mixed file selection also lets
     // Android offer its general Documents/Recent UI instead of the image-only picker.
     const canChooseDocument=!isGisAndroid() && root.isSecureContext===true && typeof root.showOpenFilePicker==='function';
-    const uploadInput=el('input',{type:'file',accept:isGisAndroid()?'image/*,.heic,.heif':'image/*,application/zip,application/x-zip-compressed,.zip,.heic,.heif',multiple:true,hidden:true,'aria-label':'원본 파일 선택'},uploadCard);
-    const galleryInput=el('input',{type:'file',accept:'image/*,.heic,.heif',multiple:true,hidden:true,'aria-label':'갤러리 사진 선택'},uploadCard);
-    el('div',{className:'gp-meta',text:isGisAndroid()?'현장 GIS 앱: 원본 파일 선택 → 사진 및 미디어 위치 접근 허용 → GPS 원본 사진 선택. 사진 GPS 확인 후 압축·업로드합니다.':(canChooseDocument?'기존 사진: 기기 파일 열기 → 내장 저장공간 → DCIM → Camera에서 선택하세요. 최근 항목 대신 실제 사진 폴더를 여세요. 위치 포함 여부를 업로드 전에 확인합니다.':'브라우저가 기기 문서 선택을 지원하지 않습니다. 파일 또는 갤러리로 선택하면 업로드 전에 GPS를 확인합니다.')},uploadCard);
+    const uploadInput=el('input',{type:'file',accept:isGisAndroid()?'image/*,.heic,.heif':'image/*,application/zip,application/x-zip-compressed,.zip,.heic,.heif',multiple:true,hidden:true,'aria-label':'원본 파일 선택'},legacyUploadCard);
+    const galleryInput=el('input',{type:'file',accept:'image/*,.heic,.heif',multiple:true,hidden:true,'aria-label':'갤러리 사진 선택'},legacyUploadCard);
+    el('div',{className:'gp-meta',text:isGisAndroid()?'현장 GIS 앱: 원본 파일 선택 → 사진 및 미디어 위치 접근 허용 → GPS 원본 사진 선택. 사진 GPS 확인 후 압축·업로드합니다.':(canChooseDocument?'기존 사진: 기기 파일 열기 → 내장 저장공간 → DCIM → Camera에서 선택하세요. 최근 항목 대신 실제 사진 폴더를 여세요. 위치 포함 여부를 업로드 전에 확인합니다.':'브라우저가 기기 문서 선택을 지원하지 않습니다. 파일 또는 갤러리로 선택하면 업로드 전에 GPS를 확인합니다.')},legacyUploadCard);
     if (!isGisAndroid() && /Android/i.test(root.navigator?.userAgent || '')) {
-      const shareHelp = el('div', {className:'gp-meta'}, uploadCard);
+      const shareHelp = el('div', {className:'gp-meta'}, legacyUploadCard);
       const updateShareHelp = () => {
         shareHelp.textContent = document.querySelector('link[rel="manifest"][href*="gis-share.webmanifest"]') && root.navigator?.serviceWorker?.controller
           ? '웹 공유 준비 완료: 크롬 메뉴 → 앱 설치(한 번만) → 내 파일 DCIM/Camera → 사진 선택 → 공유 → 현장 GIS. GPS 확인 후 Drive 업로드. APK 설치/업데이트 불필요. 사이트 데이터 삭제 후에는 공유 전에 이 준비 상태를 다시 확인하세요.'
@@ -2738,9 +2865,9 @@
       updateShareHelp();
       root.addEventListener('gis-share-ready',updateShareHelp);
     }
-    const zipInput=el('input',{type:'file',accept:'.zip,application/zip,application/x-zip-compressed',hidden:true,'aria-label':'원본 ZIP 파일 선택'},uploadCard);
-    const cameraInput=el('input',{type:'file',accept:'image/*',capture:'environment',hidden:true,'aria-label':'현장 즉시 촬영 파일'},uploadCard);
-    const uploadRow=el('div',{className:'gp-row'},uploadCard);
+    const zipInput=el('input',{type:'file',accept:'.zip,application/zip,application/x-zip-compressed',hidden:true,'aria-label':'원본 ZIP 파일 선택'},legacyUploadCard);
+    const cameraInput=el('input',{type:'file',accept:'image/*',capture:'environment',hidden:true,'aria-label':'현장 즉시 촬영 파일'},legacyUploadCard);
+    const uploadRow=el('div',{className:'gp-row'},legacyUploadCard);
     const documentPick=el('button',{type:'button',className:'gp-btn primary',text:'기기 파일 열기',hidden:!canChooseDocument,onclick:()=>void chooseDeviceDocuments()},uploadRow);
     const uploadPick=el('button',{type:'button',className:canChooseDocument?'gp-btn':'gp-btn primary',text:canChooseDocument?'기존 파일 선택':'원본 파일 선택',onclick:()=>uploadInput.click()},uploadRow);
     const galleryPick=el('button',{type:'button',className:'gp-btn',text:'갤러리 선택',hidden:isGisAndroid(),onclick:()=>galleryInput.click()},uploadRow);
@@ -2748,14 +2875,14 @@
     const zipPick=el('button',{type:'button',className:'gp-btn',text:'원본 ZIP 선택',onclick:()=>zipInput.click()},uploadRow);
     const uploadGo=el('button',{type:'button',className:'gp-btn primary',text:'Drive 업로드',disabled:true,onclick:()=>void uploadSelectedPhotos()},uploadRow);
     const uploadClear=el('button',{type:'button',className:'gp-btn',text:'선택 초기화',onclick:()=>{uploadQueue=[];uploadFolderId='';uploadInput.value='';galleryInput.value='';zipInput.value='';cameraInput.value='';if(ui)ui.allowMissingGps.checked=false;renderUploadQueue();}},uploadRow);
-    const gpsWarning=el('div',{className:'gp-card',hidden:true},uploadCard);
+    const gpsWarning=el('div',{className:'gp-card',hidden:true},legacyUploadCard);
     el('div',{className:'gp-meta',text:'선택된 파일에서 촬영 위치를 확인할 수 없습니다. 기기 파일 열기가 보이면 내장 저장공간 → DCIM → Camera에서 같은 사진을 선택해 보세요. 같은 사진의 GPS가 계속 없으면 웹 공유 또는 위치가 포함된 원본 ZIP을 사용할 수 있습니다. 촬영 위치를 임의로 만들지 않습니다.'},gpsWarning);
     const missingLabel=el('label',{className:'gp-row'},gpsWarning);
     const allowMissingGps=el('input',{type:'checkbox','aria-label':'GPS 누락 사진도 업로드 허용'},missingLabel);
     el('span',{text:'GPS 누락 사진도 업로드 허용'},missingLabel);
     allowMissingGps.addEventListener('change',()=>{if(ui)ui.uploadGo.disabled=uploadBlocked();});
-    const uploadStatus=el('div',{className:'gp-meta',role:'status','aria-live':'polite',text:'사진 여러 장을 한 번에 선택할 수 있습니다.'},uploadCard);
-    const uploadList=el('div',{style:'display:grid;gap:4px;max-height:140px;overflow:auto'},uploadCard);
+    const uploadStatus=el('div',{className:'gp-meta',role:'status','aria-live':'polite',text:'사진 여러 장을 한 번에 선택할 수 있습니다.'},legacyUploadCard);
+    const uploadList=el('div',{style:'display:grid;gap:4px;max-height:140px;overflow:auto'},legacyUploadCard);
     async function chooseDeviceDocuments() {
       if(uploading||checkingUploads||!canChooseDocument)return;
       // Called on the initiating click: no preliminary await or automatic fallback chooser.
@@ -2883,6 +3010,7 @@
     ui.panel.hidden = false;
     if (viewMode === 'list') showListView();
     else updatePanelHeader();
+    maybeRunInbox();
   }
 
   function onLayerToggle(checked) {
@@ -2909,6 +3037,7 @@
     const uploadBtn = document.getElementById('btn-photos-upload');
     if (uploadBtn) uploadBtn.addEventListener('click', e => {
       e.preventDefault(); e.stopPropagation(); viewMode = 'list'; openPanel();
+      if (!isGisAndroid()) return; // Web upload opens the inbox instructions, not a legacy picker.
       if (!uploading && !checkingUploads) (ui.documentPick && !ui.documentPick.hidden ? ui.documentPick : ui.uploadPick).click();
     });
     updateCountBadge();
@@ -2932,11 +3061,14 @@
     if(!isGisAndroid())loadSdk().then(() => { try { ensureTokenClient(); } catch {} }).catch(() => {});
 
     document.addEventListener('visibilitychange', () => {
+      // Returning from Samsung My Files to an already-open mobile page is also an open.
+      maybeRunInbox();
       if (document.visibilityState === 'visible' && layerVisible && !connected() && hasAuthHint() && !authPending) {
         requestAuth(true, false);
       }
     });
 
+    root.addEventListener('pageshow',e=>{if(e.persisted)maybeRunInbox();});
     root.addEventListener('pagehide', () => {
       clearRefreshTimer();
       cancelPickMode();
@@ -2960,6 +3092,7 @@
           files.some(f=>!(f instanceof File)) ||
           files.reduce((n,f)=>n+f.size,0)>100*1024*1024) return false;
       viewMode='list'; openPanel();
+      if(legacyUploadDetails)legacyUploadDetails.open=true;
       await setUploadFiles(files);
       return true;
     },
