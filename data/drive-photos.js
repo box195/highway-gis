@@ -1,4 +1,4 @@
-// HIGHWAY-GIS FIELD PHOTOS & COORDINATE RECORDS MODULE (v3.2)
+// HIGHWAY-GIS FIELD PHOTOS & COORDINATE RECORDS MODULE (v3.3)
 // Independent coordinate-based layer backed by Google Drive API v3:
 // - READ_SCOPE  (drive.readonly): lists & reads existing field photos (originals never modified/deleted).
 // - WRITE_SCOPE (drive.file):     creates new photo files and app-managed gis-field-records.json; never modifies existing photos.
@@ -8,7 +8,7 @@
 (function (root) {
   'use strict';
 
-  const VERSION = 'v3.2-photo-upload-100kb';
+  const VERSION = 'v3.3-photo-upload-compatible';
   const CLIENT_ID = '580980978883-famlfm07johm3pui3tfe3u88ohfjpe0p.apps.googleusercontent.com';
   const TARGET_FOLDER_NAME = 'GIS_현장기록';
   const RECORDS_FILENAME = 'gis-field-records.json';
@@ -306,7 +306,7 @@
   function jpegExifSegment(buffer) {
     const b = new Uint8Array(buffer);
     if (b.length < 4 || b[0] !== 255 || b[1] !== 216) return null;
-    let p = 2, found = null, unsafe = false, extraApp1 = false;
+    let p = 2, found = null, unsafe = false, xmp = [];
     while (p + 4 <= b.length && b[p] === 255) {
       while (p < b.length && b[p] === 255) p++;
       const marker = b[p++];
@@ -317,18 +317,71 @@
       if (marker === 0xe1) {
         const exif = b[p+2] === 69 && b[p+3] === 120 && b[p+4] === 105 && b[p+5] === 102 && b[p+6] === 0 && b[p+7] === 0;
         if (exif && !found) found = b.slice(p-2, p+len);
-        else if (exif) unsafe = true;
-        else {
-          extraApp1 = true;
+        else if (exif) {
+          const duplicate=b.subarray(p-2,p+len);
+          if(duplicate.length!==found.length || duplicate.some((v,i)=>v!==found[i])) unsafe=true;
+        } else {
           const extra = new TextDecoder().decode(b.subarray(p+2,p+len));
-          if (/MotionPhoto|MicroVideo|GDepth|HDRGainMap/i.test(extra)) unsafe = true;
+          if (extra.includes('ns.adobe.com/xap/1.0/') || extra.includes('ns.adobe.com/xmp/extension/')) xmp.push(extra);
         }
       }
-      // MPF/multi-picture JPEG can contain additional image data; keep original.
-      if (marker === 0xe2 && b[p+2] === 77 && b[p+3] === 80 && b[p+4] === 70 && b[p+5] === 0) unsafe = true;
+      // MPF/HDR/motion-photo auxiliary data is intentionally not carried into the resized
+      // still image. This is independent of the primary EXIF GPS and capture metadata.
       p += len;
     }
-    return { segment: found, unsafe, extraApp1 };
+    return { segment: found, unsafe, xmp };
+  }
+
+  const XMP_CAPTURE_TAGS=['GPSLatitude','GPSLongitude','GPSAltitude','GPSAltitudeRef','GPSDateStamp','GPSTimeStamp','GPSMapDatum','GPSImgDirection','GPSImgDirectionRef','DateTimeOriginal','DateTimeDigitized','OffsetTimeOriginal','CreateDate'];
+  function xmpCaptureFields(packets) {
+    const fields={};
+    for(const packet of packets||[]) {
+      for(const key of XMP_CAPTURE_TAGS) {
+        const match=packet.match(new RegExp('(?:exif|exifEX|xmp):'+key+'\\s*=\\s*["\\x27]([^"\\x27]*)["\\x27]','i')) ||
+          packet.match(new RegExp('<(?:exif|exifEX|xmp):'+key+'(?:\\s[^>]*)?>([^<]*)<\\/(?:exif|exifEX|xmp):'+key+'>','i'));
+        if(match && !fields[key]) fields[key]=match[1].trim();
+      }
+    }
+    return fields;
+  }
+
+  function xmpCaptureSegment(fields) {
+    const pairs=Object.entries(fields);
+    if(!pairs.length)return null;
+    const esc=x=>String(x).replace(/&(?!(?:amp|lt|gt|quot|apos|#\d+|#x[0-9a-f]+);)/gi,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;');
+    const payload='http://ns.adobe.com/xap/1.0/\0<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><rdf:Description xmlns:exif="http://ns.adobe.com/exif/1.0/" xmlns:xmp="http://ns.adobe.com/xap/1.0/" xmlns:exifEX="http://cipa.jp/exif/1.0/" '+pairs.map(([k,v])=>(k==='CreateDate'?'xmp:':k==='OffsetTimeOriginal'?'exifEX:':'exif:')+k+'="'+esc(v)+'"').join(' ')+'/></rdf:RDF></x:xmpmeta>';
+    const bytes=new TextEncoder().encode(payload),len=bytes.length+2;
+    if(len>65535)throw new Error('XMP 크기 오류');
+    const segment=new Uint8Array(bytes.length+4);segment.set([255,225,len>>8,len&255]);segment.set(bytes,4);
+    return segment;
+  }
+
+  function xmpCoordinate(value) {
+    const s=String(value||'').trim(),m=s.match(/^([+-]?\d+(?:\.\d+)?)(?:[,\s]+(\d+(?:\.\d+)?))?(?:[,\s]+(\d+(?:\.\d+)?))?\s*([NSEW])?$/i);
+    if(!m)return NaN;
+    const v=Math.abs(Number(m[1]))+Number(m[2]||0)/60+Number(m[3]||0)/3600;
+    return (/[SW]/i.test(m[4]||'') || Number(m[1])<0 ? -1:1)*v;
+  }
+
+  function captureMetadata(buffer) {
+    const exif=parseExif(buffer);
+    try {
+      const jpeg=jpegExifSegment(buffer), fields=xmpCaptureFields(jpeg?.xmp);
+      if(!exif.gps && fields.GPSLatitude && fields.GPSLongitude) {
+        const lat=xmpCoordinate(fields.GPSLatitude),lng=xmpCoordinate(fields.GPSLongitude);
+        if(isValidPos({lat,lng})){
+          exif.gps={lat:Number(lat.toFixed(7)),lng:Number(lng.toFixed(7))};
+          const raw=String(fields.GPSAltitude||'').split('/'), alt=Number(raw[0])/(Number(raw[1])||1);
+          if(fields.GPSAltitude&&Number.isFinite(alt))exif.gps.alt=Number(((fields.GPSAltitudeRef==='1'?-1:1)*alt).toFixed(2));
+        }
+      }
+      if(!exif.dateTimeOriginal && (fields.DateTimeOriginal||fields.CreateDate)){
+        const raw=fields.DateTimeOriginal||fields.CreateDate;
+        const m=raw.match(/^(\d{4})[-:](\d{2})[-:](\d{2})[T ](\d{2}:\d{2}:\d{2})(?:\.\d+)?(Z|[+-]\d{2}:\d{2})?/);
+        if(m){exif.dateTimeOriginal=m[1]+':'+m[2]+':'+m[3]+' '+m[4];exif.offsetTimeOriginal=fields.OffsetTimeOriginal||m[5]||null;}
+      }
+      return {exif,fields,jpeg};
+    }catch{return {exif,fields:{},jpeg:null};}
   }
 
   function updateExifGeometry(segment, width, height) {
@@ -393,8 +446,9 @@
     let bitmap, imageUrl, canvas;
     try {
       const source=await file.arrayBuffer();
-      const info=jpegExifSegment(source), exif=parseExif(source);
-      if (!info || info.unsafe || exif.notes.length || (info.segment && !exif.found) || (info.extraApp1 && (!exif.gps || !exif.dateTimeOriginal))) return original('EXIF 안전 확인 불가로 원본 유지',exif);
+      const capture=captureMetadata(source), info=capture.jpeg, exif=capture.exif;
+      const xmpSegment=xmpCaptureSegment(capture.fields);
+      if (!info || info.unsafe || exif.notes.length || (info.segment && !exif.found)) return original('EXIF 안전 확인 불가로 원본 유지',exif);
       if (typeof root.createImageBitmap==='function') {
         try { bitmap=await root.createImageBitmap(file,{imageOrientation:'from-image'}); } catch {}
       }
@@ -407,7 +461,7 @@
       const w=bitmap.naturalWidth || bitmap.width, h=bitmap.naturalHeight || bitmap.height;
       if(!w || !h) throw new Error('사진 해상도 확인 실패');
       // Target includes the complete EXIF segment, not just encoded image bytes.
-      const target=100*1024, overhead=info.segment?.length || 0;
+      const target=100*1024, overhead=(info.segment?.length || 0)+(xmpSegment?.length || 0);
       if(file.size<=target) return original('이미 100KB 이하로 원본 유지',exif);
       const budget=Math.max(1000,target-overhead);
       let longest=Math.min(1600,Math.max(w,h)), best=null, width=0,height=0;
@@ -438,10 +492,13 @@
       }
       if(!best)throw new Error('JPEG 변환 실패');
       let blob=best.blob;
-      if(info.segment) {
-        const output=insertExif(await blob.arrayBuffer(),updateExifGeometry(info.segment,best.width,best.height));
-        const check=parseExif(output.buffer);
-        if(!check.found || check.notes.length || !sameCaptureExif(exif,check)) return original('GPS/촬영정보 검증 실패로 원본 유지',exif);
+      if(info.segment || xmpSegment) {
+        let output=new Uint8Array(await blob.arrayBuffer());
+        if(xmpSegment) output=insertExif(output.buffer,xmpSegment);
+        if(info.segment) output=insertExif(output.buffer,updateExifGeometry(info.segment,best.width,best.height));
+        const verified=captureMetadata(output.buffer),check=verified.exif;
+        if((info.segment && !check.found) || check.notes.length || !sameCaptureExif(exif,check) ||
+          JSON.stringify(capture.fields)!==JSON.stringify(verified.fields)) return original('GPS/촬영정보 검증 실패로 원본 유지',exif);
         blob=new Blob([output],{type:'image/jpeg'});
       }
       if(blob.size>=file.size) return original('기존 파일이 이미 작아 원본 유지',exif);
@@ -723,7 +780,7 @@
     groupPhotos,
     filterRecords,
     isImageDriveFile,
-    jpegExifSegment, updateExifGeometry, insertExif, sameCaptureExif, compressFieldPhoto
+    jpegExifSegment, updateExifGeometry, insertExif, sameCaptureExif, captureMetadata, xmpCaptureFields, xmpCaptureSegment, compressFieldPhoto
   };
 
   if (!root.document) {
@@ -1371,7 +1428,7 @@
             if (resp.ok) {
               const buf = await resp.arrayBuffer();
               if (myRun !== syncAbort) return;
-              const exif = parseExif(buf);
+              const exif = captureMetadata(buf).exif;
               let changed = false;
               if (!isValidPos({ lat: item.origLat, lng: item.origLng }) && exif.gps && isValidPos(exif.gps)) {
                 item.origLat = exif.gps.lat;
