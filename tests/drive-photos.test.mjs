@@ -141,3 +141,12 @@ test('UI simplification, dual-scope auth, and zero secrets/facility-linking inva
   assert.equal(source.includes('client_secret'), false);
   assert.equal(source.includes('refresh_token'), false);
 });
+
+test('photo list shows newest groups first, with unknown dates last', () => {
+  const p = (id,date,time,lat) => ({id,name:id+'.jpg',date,time,lat,lng:1,category:'선로'});
+  const groups=DP.groupPhotos([p('old','2026-12-01','13:00:00',1),p('morning','2026-12-24','08:00:00',1),p('noon','2026-12-24','12:00:00',1.001),p('unknownTime','2026-12-24',null,1.001),p('newest','2026-12-29','10:00:00',1),p('unknownDate',null,null,1)]);
+  const before=Array.from(groups,g=>g.id);
+  assert.deepEqual(Array.from(DP.orderPhotoGroupsNewestFirst(groups),g=>g.id),['grp_newest','grp_noon','grp_morning','grp_old','grp_unknownDate']);
+  assert.deepEqual(Array.from(groups,g=>g.id),before);
+  assert.match(source,/orderPhotoGroupsNewestFirst\(currentGroups\)\.slice\(0, listLimit\)/);
+});
