@@ -257,37 +257,70 @@ function inboxCleanup_(src,v,c,key,token,rawProof=null){
 
 // Server codec is a separate bounded, dependency-free Apps Script file. No
 // source image is returned to the browser for this operation.
+function inboxLeaseName_(key){return 'GIS_INBOX_LEASE_'+key;}
 function inboxProcess_(p,src,c,token,folder){
   if(typeof GisPhotoCodec==='undefined'||typeof GisPhotoCodec.compress!=='function'||typeof GisPhotoCodec.verify!=='function')return error_(422,'서버 압축 준비 안 됨 · 원본 보존');
-  const raw=inboxBytes_(src,token,MAX_MEDIA);
-  if(!raw||inboxDigest_(Utilities.DigestAlgorithm.MD5,raw)!==src.md5Checksum)return error_(409,'원본 사진 확인 실패');
-  const sourceSha=inboxSha_(raw),key=inboxRecordKey_(src);
-  const args={id:src.id,md5:src.md5Checksum,version:String(src.version),sourceSha};
-  const old=inboxRecord_(c.props,key);
-  if(old&&old.sourceSha!==sourceSha)return error_(409,'원본 사진 내용이 일치하지 않습니다.');
-  const existing=old&&inboxOutput_(old,c,key,token);
-  if(!existing){
-    // Reserve and create through the same checks used by the explicit browser path.
-    // Codec failures never fall back to an automatic raw transfer to the handset.
-    let compressed;
-    try{
-      const output=GisPhotoCodec.compress(raw);
-      if(!output||output.length<4||output.length>INBOX_TARGET||GisPhotoCodec.verify(raw,output)!==true)throw Error('unsafe');
-      compressed=Array.from(output,b=>b>127?b-256:b);
-    }catch(_){return error_(422,'서버 압축 미지원 · 원본 보존 (필요시 브라우저 압축)');}
-    const put=inboxRpc_({...args,action:'inboxPut',base64:Utilities.base64Encode(compressed)},token,folder,raw,c);
-    if(!put.ok)return put;
-  }
-  // Re-download the actual stored result, not merely the compressor output.
-  const result=inboxRpc_({...args,action:'inboxResult'},token,folder,null,c);
-  if(!result.ok)return result;
+  const key=inboxRecordKey_(src),leaseName=inboxLeaseName_(key),lease=Utilities.getUuid(),lock=LockService.getScriptLock();
+  if(!lock.tryLock(3000))return error_(503,'접수 준비 중 · 재시도');
   try{
-    const actual=Utilities.base64Decode(result.data.base64);
-    if(actual.length!==result.data.size||actual.length>INBOX_TARGET||inboxSha_(actual)!==result.data.sha||GisPhotoCodec.verify(raw,actual)!==true)throw Error('unsafe');
-  }catch(_){return error_(422,'서버 저장결과 GPS/촬영일 검증 실패 · 원본 보존');}
-  return inboxRpc_({...args,action:'inboxPublish',sha:result.data.sha},token,folder,raw,c);
+    const active=JSON.parse(c.props.getProperty(leaseName)||'null');
+    if(active&&active.until>Date.now())return error_(503,'같은 사진을 처리하고 있습니다.');
+    c.props.setProperty(leaseName,JSON.stringify({id:lease,until:Date.now()+370000}));
+  }finally{lock.releaseLock();}
+  try{
+    const raw=inboxBytes_(src,token,MAX_MEDIA);
+    if(!raw||inboxDigest_(Utilities.DigestAlgorithm.MD5,raw)!==src.md5Checksum)return error_(409,'원본 사진 확인 실패');
+    const sourceSha=inboxSha_(raw);
+    let v=inboxRecord_(c.props,key);
+    if(v&&v.sourceSha!==sourceSha)return error_(409,'원본 사진 내용이 일치하지 않습니다.');
+    let f=v&&inboxOutput_(v,c,key,token);
+    if(!f){
+      let compressed;
+      try{
+        const output=GisPhotoCodec.compress(raw);
+        if(!output||output.length<4||output.length>INBOX_TARGET||GisPhotoCodec.verify(raw,output)!==true)throw Error('unsafe');
+        compressed=Array.from(output,b=>b>127?b-256:b);
+      }catch(_){return error_(422,'서버 압축 미지원 · 원본 보존 (필요시 브라우저 압축)');}
+      const srcNow=inboxMeta_(src.id,token);
+      if(!inboxUnchangedSource_(src,srcNow,c.inbox))return error_(409,'원본 사진이 저장 전 변경됐습니다.');
+      const sha=inboxSha_(compressed);
+      if(!v){
+        const generated=result_(request_(url_(API+'/files/generateIds',{count:1,space:'drive',type:'files'}),token));
+        if(!generated.ok||!isId_(generated.data.ids?.[0]))return error_(503,'결과 파일 ID 생성 실패');
+        v={id:generated.data.ids[0],size:compressed.length,sha,sourceSha,verified:false};
+        c.props.setProperty(key,JSON.stringify(v));
+      }else if(v.verified||v.sha!==sha||v.size!==compressed.length)return error_(409,'기존 처리 예약과 결과가 다릅니다. 원본은 보존되었습니다.');
+      const made=multipart_({id:v.id,name:src.name.slice(0,250),parents:[c.temp],mimeType:'image/jpeg',appProperties:{gisInboxKey:key}},compressed,'image/jpeg',token);
+      f=inboxOutput_(v,c,key,token);
+      if(!f)return made.ok?error_(503,'결과 확인 지연'):made;
+    }
+    // Re-read actual persisted bytes, verify all original capture fields and exact SEF.
+    const result=inboxBytes_(f,token,INBOX_TARGET);
+    if(!result||inboxSha_(result)!==v.sha)return error_(409,'저장한 결과 파일의 내용이 일치하지 않습니다.');
+    try{if(GisPhotoCodec.verify(raw,result)!==true)throw Error('unsafe');}
+    catch(_){return error_(422,'서버 저장결과 GPS/촬영일 검증 실패 · 원본 보존');}
+    const sourceNow=inboxMeta_(src.id,token);
+    if(!inboxUnchangedSource_(src,sourceNow,c.inbox))return error_(409,'원본 사진이 저장 전 변경됐습니다.');
+    const outputNow=inboxOutput_(v,c,key,token);
+    if(!outputNow||String(outputNow.version)!==String(f.version)||outputNow.md5Checksum!==f.md5Checksum)return error_(409,'저장 결과가 변경됐습니다.');
+    if(inboxDirect_(f,c.temp)){
+      const moved=result_(request_(url_(API+'/files/'+v.id,{addParents:c.root,removeParents:c.temp,fields:INBOX_FIELDS,supportsAllDrives:true}),token,'patch','{}','application/json'));
+      if(!moved.ok)return moved;
+      if(!inboxDirect_(moved.data,c.root)||moved.data.md5Checksum!==f.md5Checksum||Number(moved.data.size)!==v.size)return error_(409,'GIS 결과 저장 위치 확인 실패');
+    }
+    const rootFile=inboxOutput_(v,c,key,token);
+    if(!inboxDirect_(rootFile,c.root)||rootFile.md5Checksum!==f.md5Checksum)return error_(409,'GIS 저장 확인 실패');
+    v.verified=true;c.props.setProperty(key,JSON.stringify(v));
+    const hdrReduced=GisPhotoCodec.hasHdrGainMap(raw)===true&&GisPhotoCodec.hasHdrGainMap(result)!==true;
+    const cleanup=inboxCleanup_(sourceNow,v,c,key,token,raw);
+    return ok_({verified:true,size:v.size,cleanup,hdrReduced});
+  }finally{
+    if(lock.tryLock(3000)){
+      try{const active=JSON.parse(c.props.getProperty(leaseName)||'null');if(active&&active.id===lease)c.props.deleteProperty(leaseName);}
+      finally{lock.releaseLock();}
+    }
+  }
 }
-
 function inboxRpc_(p,token,folder,rawProof=null,knownFolders=null){
   const c=knownFolders||inboxFolders_(token,folder);if(!c)return error_(409,'원본접수 폴더 설정이 필요합니다.');
   if(p.action==='inboxList'){
@@ -314,6 +347,8 @@ function inboxRpc_(p,token,folder,rawProof=null,knownFolders=null){
   }
   const lock=LockService.getScriptLock();if(!lock.tryLock(5000))return error_(503,'다른 기기에서 원본접수를 처리하고 있습니다.');
   try{
+    const active=JSON.parse(c.props.getProperty(inboxLeaseName_(key))||'null');
+    if(active&&active.until>Date.now())return error_(503,'같은 사진을 처리하고 있습니다.');
     // Re-check parent, content and version after waiting for the lock.
     const fresh=inboxMeta_(src.id,token);
     if(!inboxSource_(fresh,c.inbox)||fresh.md5Checksum!==src.md5Checksum||String(fresh.version)!==String(src.version)||Number(fresh.size)!==Number(src.size))return error_(409,'원본 사진이 처리 중 변경됐습니다.');
@@ -442,7 +477,7 @@ function main_(p){
   }
   return error_(400,'Unknown operation');
 }
-function doGet(){return output_({service:'GIS photo session',version:4,inbox:'fast-camera-preview',pairing:'single-use',privateOperations:'session required'});}
+function doGet(){return output_({service:'GIS photo session',version:5,inbox:'parallel-fast-camera-preview',pairing:'single-use',privateOperations:'session required'});}
 function doPost(e){
   try{
     const raw=e?.postData?.contents;
