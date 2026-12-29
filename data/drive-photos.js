@@ -1,4 +1,4 @@
-// HIGHWAY-GIS FIELD PHOTOS & COORDINATE RECORDS MODULE (v3.4)
+// HIGHWAY-GIS FIELD PHOTOS & COORDINATE RECORDS MODULE (v3.5)
 // Independent coordinate-based layer backed by Google Drive API v3:
 // - READ_SCOPE  (drive.readonly): lists & reads existing field photos (originals never modified/deleted).
 // - WRITE_SCOPE (drive.file):     creates new photo files and app-managed gis-field-records.json; never modifies existing photos.
@@ -8,7 +8,7 @@
 (function (root) {
   'use strict';
 
-  const VERSION = 'v3.4-photo-session';
+  const VERSION = 'v3.5-gps-preflight-zip';
   const CLIENT_ID = '580980978883-famlfm07johm3pui3tfe3u88ohfjpe0p.apps.googleusercontent.com';
   const TARGET_FOLDER_NAME = 'GIS_현장기록';
   const RECORDS_FILENAME = 'gis-field-records.json';
@@ -283,6 +283,12 @@
             out.gps = { lat: Number(lat.toFixed(7)), lng: Number(lng.toFixed(7)) };
           }
         }
+        // Android media privacy redaction retains GPS entries but zeroes both rational numbers
+        // and direction references. Distinguish this from a photo never containing GPS.
+        const zeroRationals = entry => entry && entry.type === 5 && entry.num === 3 &&
+          [0,1,2].every(i => u32(entry.valOff+i*8)===0 && u32(entry.valOff+i*8+4)===0);
+        if(!out.gps && !latRef && !lngRef && zeroRationals(gpsIfd.get(2)) && zeroRationals(gpsIfd.get(4)))
+          out.gpsRedacted=true;
         const altEntry = gpsIfd.get(6);
         if (altEntry && (altEntry.type === 5 || altEntry.type === 10)) {
           const alt = readRational(altEntry, 0, altEntry.type === 10);
@@ -510,6 +516,71 @@
       if(imageUrl) URL.revokeObjectURL(imageUrl);
       if(canvas) {canvas.width=1; canvas.height=1;}
     }
+  }
+
+
+  // Import user-selected original ZIPs locally; never unpack paths to disk or send archives
+  // to another service. Only images are supported; bounds, CRC and byte budgets are checked.
+  const ZIP_FILE_LIMIT=250,ZIP_IMAGE_LIMIT=32*1024*1024,ZIP_TOTAL_LIMIT=400*1024*1024;
+  const ZIP_MIME={jpg:'image/jpeg',jpeg:'image/jpeg',png:'image/png',webp:'image/webp',heic:'image/heic',heif:'image/heif',gif:'image/gif',bmp:'image/bmp',tif:'image/tiff',tiff:'image/tiff',avif:'image/avif'};
+  const ZIP_CRC_TABLE=(()=>{const t=new Uint32Array(256);for(let n=0;n<256;n++){let c=n;for(let i=0;i<8;i++)c=(c&1)?0xedb88320^(c>>>1):c>>>1;t[n]=c>>>0;}return t;})();
+  function crc32(bytes){let c=0xffffffff;for(const b of bytes)c=ZIP_CRC_TABLE[(c^b)&255]^(c>>>8);return (c^0xffffffff)>>>0;}
+  async function inflateZipEntry(blob,method,size){
+    if(method===0){if(blob.size!==size)throw Error('ZIP 저장 크기 오류');return new Uint8Array(await blob.arrayBuffer());}
+    if(method!==8)throw Error('지원하지 않는 ZIP 압축 방식');
+    if(!root.DecompressionStream)throw Error('이 브라우저에서 ZIP 압축 해제를 지원하지 않습니다.');
+    const reader=blob.stream().pipeThrough(new DecompressionStream('deflate-raw')).getReader(),parts=[];
+    let count=0;
+    try{while(true){const r=await reader.read();if(r.done)break;count+=r.value.length;if(count>size||count>ZIP_IMAGE_LIMIT)throw Error('ZIP 압축 해제 용량 오류');parts.push(r.value);}}
+    finally{try{await reader.cancel();}catch{}}
+    if(count!==size)throw Error('ZIP 압축 해제 크기 불일치');
+    const out=new Uint8Array(count);let pos=0;for(const part of parts){out.set(part,pos);pos+=part.length;}return out;
+  }
+  async function unzipFieldPhotos(file){
+    if(file.size<22||file.size>ZIP_TOTAL_LIMIT)throw Error('ZIP 파일은 400MB 이하만 지원합니다.');
+    const tailSize=Math.min(file.size,65557),tail=new Uint8Array(await file.slice(file.size-tailSize).arrayBuffer()),tv=new DataView(tail.buffer);
+    let e=-1;for(let i=tail.length-22;i>=0;i--){if(tv.getUint32(i,true)===0x06054b50&&i+22+tv.getUint16(i+20,true)===tail.length){e=i;break;}}
+    if(e<0)throw Error('올바른 ZIP 파일이 아닙니다.');
+    const total=tv.getUint16(e+10,true),cdSize=tv.getUint32(e+12,true),cdOffset=tv.getUint32(e+16,true);
+    if(tv.getUint16(e+4,true)||tv.getUint16(e+6,true)||tv.getUint16(e+8,true)!==total||total===65535||cdSize>8*1024*1024||cdOffset+cdSize>file.size-tailSize+e)throw Error('분할/ZIP64 압축은 지원하지 않습니다.');
+    const central=new Uint8Array(await file.slice(cdOffset,cdOffset+cdSize).arrayBuffer()),cv=new DataView(central.buffer),decode=new TextDecoder('utf-8',{fatal:false});
+    const items=[];let at=0,allBytes=0;
+    for(let k=0;k<total;k++){
+      if(at+46>central.length||cv.getUint32(at,true)!==0x02014b50)throw Error('ZIP 목록 손상');
+      const flags=cv.getUint16(at+8,true),method=cv.getUint16(at+10,true),crc=cv.getUint32(at+16,true),packed=cv.getUint32(at+20,true),size=cv.getUint32(at+24,true),
+        nameLen=cv.getUint16(at+28,true),extraLen=cv.getUint16(at+30,true),commentLen=cv.getUint16(at+32,true),disk=cv.getUint16(at+34,true),offset=cv.getUint32(at+42,true);
+      const next=at+46+nameLen+extraLen+commentLen;
+      if(next>central.length)throw Error('ZIP 파일명 손상');
+      const rawName=decode.decode(central.subarray(at+46,at+46+nameLen));at=next;
+      if(rawName.endsWith('/')||rawName.startsWith('__MACOSX/'))continue;
+      const name=rawName.split(/[\\/]/).pop(),ext=name?.split('.').pop()?.toLowerCase(),mime=ZIP_MIME[ext];
+      if(!mime||!name||name.startsWith('.'))continue;
+      if(disk||flags&1||packed===0xffffffff||size===0xffffffff||offset===0xffffffff)throw Error('암호화/ZIP64 사진은 지원하지 않습니다.');
+      if(!size||size>ZIP_IMAGE_LIMIT||packed>ZIP_IMAGE_LIMIT||items.length>=ZIP_FILE_LIMIT||(allBytes+=size)>ZIP_TOTAL_LIMIT)throw Error('ZIP 사진은 250장/개별 32MB/총 400MB 이하로 선택해 주세요.');
+      if(offset+30>cdOffset)throw Error('ZIP 파일 위치 오류');
+      const local=new DataView(await file.slice(offset,offset+30).arrayBuffer());
+      if(local.getUint32(0,true)!==0x04034b50)throw Error('ZIP 항목 시작 오류');
+      const start=offset+30+local.getUint16(26,true)+local.getUint16(28,true);
+      if(start+packed>cdOffset)throw Error('ZIP 파일 범위 오류');
+      items.push({name,mime,method,crc,packed,size,start});
+    }
+    if(!items.length)throw Error('ZIP 안에 지원되는 사진이 없습니다.');
+    const files=[];
+    for(const i of items){
+      const bytes=await inflateZipEntry(file.slice(i.start,i.start+i.packed),i.method,i.size);
+      if(crc32(bytes)!==i.crc)throw Error('ZIP 사진 무결성 확인 실패: '+i.name);
+      files.push(new File([bytes],i.name,{type:i.mime}));
+    }
+    return files;
+  }
+  async function inspectUploadGps(file){
+    if(!/jpe?g$/i.test(file.type||'')&&!/\.jpe?g$/i.test(file.name||''))return {kind:'unknown',label:'GPS 미확인 (원본 형식 유지)'};
+    try{
+      const e=captureMetadata(await file.arrayBuffer()).exif;
+      if(e.gps)return {kind:'ok',label:'원본 GPS 확인됨'};
+      if(e.gpsRedacted)return {kind:'redacted',label:'선택 단계 GPS 제거됨'};
+      return {kind:'none',label:'선택 파일 GPS 없음'};
+    }catch{return {kind:'unknown',label:'GPS 확인 실패'};}
   }
 
   // ---------------- Shared records schema normalization & conflict-safe merge ----------------
@@ -780,7 +851,7 @@
     groupPhotos,
     filterRecords,
     isImageDriveFile,
-    jpegExifSegment, updateExifGeometry, insertExif, sameCaptureExif, captureMetadata, xmpCaptureFields, xmpCaptureSegment, compressFieldPhoto
+    jpegExifSegment, updateExifGeometry, insertExif, sameCaptureExif, captureMetadata, xmpCaptureFields, xmpCaptureSegment, compressFieldPhoto, unzipFieldPhotos, inspectUploadGps
   };
 
   if (!root.document) {
@@ -1576,7 +1647,16 @@
 
 
   // Uploads are explicit, sequential and limited to new files in the existing photo folder.
-  let uploadQueue = [], uploading = false, uploadFolderId = '';
+  let uploadQueue = [], uploading = false, uploadFolderId = '', checkingUploads=false;
+  function gpsNeedsApproval(){return uploadQueue.some(x=>!x.done && x.gps?.kind!=='ok');}
+  function uploadBlocked(){return uploading||checkingUploads||!uploadQueue.some(x=>!x.done)||authPending||(gpsNeedsApproval()&&!ui?.allowMissingGps?.checked);}
+  async function setUploadFiles(files){
+    if(uploading||checkingUploads||!files.length)return;
+    checkingUploads=true;uploadQueue=files.map(file=>({file,status:'GPS 확인 중...',done:false,id:null,gps:null}));uploadFolderId='';if(ui)ui.allowMissingGps.checked=false;
+    renderUploadQueue('원본 사진 GPS 확인 중...');
+    try{for(const e of uploadQueue){e.gps=await inspectUploadGps(e.file);e.status=e.gps.label+' · '+formatBytes(e.file.size);renderUploadQueue('원본 사진 GPS 확인 중...');}}
+    finally{checkingUploads=false;renderUploadQueue(gpsNeedsApproval()?'GPS 누락/미확인 사진이 있습니다. 원본 ZIP을 선택하거나 누락 사진 업로드를 허용하세요.':'GPS 확인 완료 · '+uploadQueue.length+'장');}
+  }
   function renderUploadQueue(message) {
     if(!ui) return;
     ui.uploadStatus.textContent = message || (uploadQueue.length ? uploadQueue.length+'장 선택됨' : '사진을 선택하면 이 폴더에만 저장합니다.');
@@ -1584,9 +1664,11 @@
     for(const entry of uploadQueue) {
       el('div',{className:'gp-meta',text:entry.file.name+' · '+(entry.status || formatBytes(entry.file.size))},ui.uploadList);
     }
-    ui.uploadGo.disabled=uploading || !uploadQueue.some(x=>!x.done) || authPending;
-    ui.uploadPick.disabled=uploading;
-    ui.uploadClear.disabled=uploading;
+    ui.uploadGo.disabled=uploadBlocked();
+    ui.gpsWarning.hidden=!gpsNeedsApproval()||checkingUploads;
+    ui.uploadPick.disabled=uploading||checkingUploads;
+    ui.zipPick.disabled=uploading||checkingUploads;
+    ui.uploadClear.disabled=uploading||checkingUploads;
     ui.btnDisconnect.disabled=uploading;
     ui.btnSync.disabled=uploading || syncing || authPending || !connected();
   }
@@ -1665,7 +1747,7 @@
   }
 
   async function uploadSelectedPhotos() {
-    if(uploading || !uploadQueue.some(e=>!e.done)) return;
+    if(uploadBlocked()) return;
     if(!connected() && loadSessionKey()){
       await restorePersistentSession();
       if(!connected() && loadSessionKey()){renderUploadQueue('로그인 유지 서버 연결 실패 · 다시 시도해 주세요.');return;}
@@ -1692,7 +1774,7 @@
           await createFieldPhoto(entry,prepared,folderId);
           entry.done=true;
           done++; originalTotal+=entry.file.size; uploadedTotal+=prepared.blob.size;
-          const metadata=prepared.exif ? (prepared.exif.gps?'GPS 유지':'GPS 없음')+' · '+((prepared.exif.dateTimeOriginal || prepared.exif.dateTimeDigitized || prepared.exif.dateTime)?'촬영일 유지':'촬영일 없음') : '원본 메타데이터 유지/미확인';
+          const metadata=prepared.exif ? (prepared.exif.gps?'GPS 유지':prepared.exif.gpsRedacted?'선택 단계 GPS 제거됨':'선택 파일 GPS 없음')+' · '+((prepared.exif.dateTimeOriginal || prepared.exif.dateTimeDigitized || prepared.exif.dateTime)?'촬영일 유지':'촬영일 없음') : '원본 메타데이터 유지/미확인';
           entry.status='완료 · '+formatBytes(entry.file.size)+' → '+formatBytes(prepared.blob.size)+' · '+prepared.reason+' · '+metadata;
         } catch(err) {
           entry.status='실패 · '+(err?.message || String(err));
@@ -1713,7 +1795,7 @@
       renderUploadQueue('업로드 중단: '+(err?.message || String(err)));
     } finally {
       uploading=false;
-      if(ui) { ui.uploadGo.disabled=!uploadQueue.some(e=>!e.done) || authPending; ui.uploadPick.disabled=false; ui.uploadClear.disabled=false; ui.btnDisconnect.disabled=false; updatePanelHeader(); }
+      if(ui) { renderUploadQueue(ui.uploadStatus.textContent); ui.btnDisconnect.disabled=false; updatePanelHeader(); }
     }
   }
 
@@ -1924,7 +2006,7 @@
     if (document.getElementById('gp-styles')) return;
     const style = el('style', { id: 'gp-styles' }, document.head);
     style.textContent = `
-      #gp-panel[hidden], #gp-lightbox[hidden] { display: none !important; }
+      #gp-panel[hidden], #gp-lightbox[hidden], #gp-panel [hidden] { display: none !important; }
       #gp-panel {
         position: fixed; right: 12px; top: 64px; bottom: 12px;
         width: min(460px, calc(100vw - 24px)); z-index: 100120;
@@ -2530,7 +2612,7 @@
     ui.btnAuth.hidden = isConn && !needsUserApproval && !needWrite;
     ui.btnAuth.textContent = needWrite ? '저장 권한 승인' : (isConn ? '계정 변경' : 'Google 승인');
     ui.btnSync.disabled = uploading || syncing || authPending || !isConn;
-    if(ui.uploadGo) ui.uploadGo.disabled = uploading || authPending || !uploadQueue.some(e=>!e.done);
+    if(ui.uploadGo) ui.uploadGo.disabled = uploadBlocked();
     ui.btnAdd.disabled = saving;
     ui.btnDisconnect.hidden = !isConn;
     ui.stats.textContent = '사진 ' + getFilteredPhotos().length + '장 · 직접기록 ' + getFilteredManuals().length + '건' +
@@ -2562,19 +2644,31 @@
     el('strong', {text:'📷 현장사진 업로드'}, uploadCard);
     el('div', {className:'gp-meta',text:'저장 폴더: GIS_현장기록 · JPEG 약 100KB 목표 자동 압축 · GPS/촬영일 보존'},uploadCard);
     const uploadInput=el('input',{type:'file',accept:'image/*,.heic,.heif',multiple:true,hidden:true,'aria-label':'현장사진 파일 선택'},uploadCard);
+    const zipInput=el('input',{type:'file',accept:'.zip,application/zip,application/x-zip-compressed',hidden:true,'aria-label':'원본 ZIP 파일 선택'},uploadCard);
     const uploadRow=el('div',{className:'gp-row'},uploadCard);
     const uploadPick=el('button',{type:'button',className:'gp-btn primary',text:'사진 선택',onclick:()=>uploadInput.click()},uploadRow);
+    const zipPick=el('button',{type:'button',className:'gp-btn',text:'원본 ZIP 선택',onclick:()=>zipInput.click()},uploadRow);
     const uploadGo=el('button',{type:'button',className:'gp-btn primary',text:'Drive 업로드',disabled:true,onclick:()=>void uploadSelectedPhotos()},uploadRow);
-    const uploadClear=el('button',{type:'button',className:'gp-btn',text:'선택 초기화',onclick:()=>{uploadQueue=[];uploadFolderId='';uploadInput.value='';renderUploadQueue();}},uploadRow);
+    const uploadClear=el('button',{type:'button',className:'gp-btn',text:'선택 초기화',onclick:()=>{uploadQueue=[];uploadFolderId='';uploadInput.value='';zipInput.value='';if(ui)ui.allowMissingGps.checked=false;renderUploadQueue();}},uploadRow);
+    const gpsWarning=el('div',{className:'gp-card',hidden:true},uploadCard);
+    el('div',{className:'gp-meta',text:'폰 브라우저가 기존 사진의 GPS를 제거할 수 있습니다. 내 파일 앱에서 원본 사진을 ZIP으로 압축한 뒤 원본 ZIP 선택을 사용하세요. 없는 좌표를 임의 생성하지 않습니다.'},gpsWarning);
+    const missingLabel=el('label',{className:'gp-row'},gpsWarning);
+    const allowMissingGps=el('input',{type:'checkbox','aria-label':'GPS 누락 사진도 업로드 허용'},missingLabel);
+    el('span',{text:'GPS 누락 사진도 업로드 허용'},missingLabel);
+    allowMissingGps.addEventListener('change',()=>{if(ui)ui.uploadGo.disabled=uploadBlocked();});
     const uploadStatus=el('div',{className:'gp-meta',role:'status','aria-live':'polite',text:'사진 여러 장을 한 번에 선택할 수 있습니다.'},uploadCard);
     const uploadList=el('div',{style:'display:grid;gap:4px;max-height:140px;overflow:auto'},uploadCard);
     uploadInput.addEventListener('change',()=>{
-      if(uploading) return;
-      const files=Array.from(uploadInput.files||[]);
-      if(!files.length) return;
-      uploadQueue=files.map(file=>({file,status:'대기',done:false,id:null}));uploadFolderId='';
-      uploadInput.value='';
-      renderUploadQueue();
+      if(uploading||checkingUploads) return;
+      const files=Array.from(uploadInput.files||[]);uploadInput.value='';
+      if(files.length)void setUploadFiles(files);
+    });
+    zipInput.addEventListener('change',async()=>{
+      if(uploading||checkingUploads)return;
+      const archive=zipInput.files?.[0];zipInput.value='';if(!archive)return;
+      checkingUploads=true;renderUploadQueue('원본 ZIP 읽는 중 (기기 내부에서만 처리)...');
+      try{const files=await unzipFieldPhotos(archive);checkingUploads=false;await setUploadFiles(files);}
+      catch(e){checkingUploads=false;renderUploadQueue('ZIP 읽기 실패: '+(e?.message||String(e)));}
     });
 
     // Simplified Search UI ONLY: memo, dateFrom, dateTo, category, search button, reset button.
@@ -2640,7 +2734,7 @@
     ui = {
       panel, status, btnAdd, btnSync, btnAuth, btnDisconnect,
       searchSection, stats, detail, list,
-      uploadInput, uploadPick, uploadGo, uploadClear, uploadStatus, uploadList,
+      uploadInput, uploadPick, zipPick, uploadGo, uploadClear, uploadStatus, uploadList, gpsWarning, allowMissingGps,
       lightbox, lbTitle, lbStatus, lbImg, lbMeta, lbPrev, lbNext
     };
     updatePanelHeader();
