@@ -1,4 +1,4 @@
-// HIGHWAY-GIS FIELD PHOTOS & COORDINATE RECORDS MODULE (v3.3)
+// HIGHWAY-GIS FIELD PHOTOS & COORDINATE RECORDS MODULE (v3.4)
 // Independent coordinate-based layer backed by Google Drive API v3:
 // - READ_SCOPE  (drive.readonly): lists & reads existing field photos (originals never modified/deleted).
 // - WRITE_SCOPE (drive.file):     creates new photo files and app-managed gis-field-records.json; never modifies existing photos.
@@ -8,7 +8,7 @@
 (function (root) {
   'use strict';
 
-  const VERSION = 'v3.3-photo-upload-compatible';
+  const VERSION = 'v3.4-photo-session';
   const CLIENT_ID = '580980978883-famlfm07johm3pui3tfe3u88ohfjpe0p.apps.googleusercontent.com';
   const TARGET_FOLDER_NAME = 'GIS_현장기록';
   const RECORDS_FILENAME = 'gis-field-records.json';
@@ -840,6 +840,92 @@
   let listLimit = 80;
   let thumbObserver = null;
 
+
+  // Persistent session support is enabled only when the owner's Apps Script deployment
+  // is configured. Browser keeps a folder-scoped device key, never a Google refresh token.
+  const SESSION_CONFIG='./data/drive-session-config.json';
+  const SESSION_KEY='highway_gis_photo_device_session_v1';
+  let sessionEndpoint='',sessionKey='',sessionReady=false,sessionInit=null,sessionRestore=null;
+  function loadSessionKey(){try{const k=localStorage.getItem(SESSION_KEY)||'';return /^[0-9a-f]{64}$/.test(k)?k:'';}catch{return '';}}
+  function saveSessionKey(k){try{if(k)localStorage.setItem(SESSION_KEY,k);else localStorage.removeItem(SESSION_KEY);}catch{}}
+  function newSessionKey(){return Array.from(root.crypto.getRandomValues(new Uint8Array(32)),b=>b.toString(16).padStart(2,'0')).join('');}
+  function isSessionEndpoint(v){return /^https:\/\/script\.google\.com\/macros\/s\/[A-Za-z0-9_-]+\/exec$/.test(String(v||''));}
+  async function sessionConfig(){
+    if(sessionInit)return sessionInit;
+    sessionInit=(async()=>{
+      try{
+        const r=await fetch(SESSION_CONFIG,{cache:'no-store'});
+        if(r.ok){const c=await r.json();if(isSessionEndpoint(c.endpoint))sessionEndpoint=c.endpoint;}
+      }catch{}
+      return sessionEndpoint;
+    })();
+    return sessionInit;
+  }
+  async function sessionRpc(action,args={},key=sessionKey){
+    if(!sessionEndpoint)throw new Error('세션 서버 미연결');
+    const r=await fetch(sessionEndpoint,{method:'POST',headers:{'Content-Type':'text/plain;charset=UTF-8'},credentials:'omit',referrerPolicy:'no-referrer',cache:'no-store',body:JSON.stringify({...args,action,key})});
+    if(!r.ok)throw new Error('세션 서버 접속 실패 (HTTP '+r.status+')');
+    const data=await r.json();
+    if(!data.ok){
+      const e=new Error(data.error?.message||'세션 요청 실패');e.status=data.status||500;throw e;
+    }
+    return data.data;
+  }
+  function clearPersistentSession(){
+    sessionReady=false;sessionKey='';saveSessionKey('');
+  }
+  function setSessionConnected(key){
+    sessionKey=key;sessionReady=true;saveSessionKey(key);
+    grantedScopeStr=FULL_SCOPE;expiresAt=0;needsUserApproval=false;setAuthHint(true);clearRefreshTimer();
+    if(ui)updatePanelHeader();
+  }
+  function restorePersistentSession(){
+    if(sessionRestore)return sessionRestore;
+    sessionRestore=restoreSessionOnce().then(ok=>{if(!ok)sessionRestore=null;return ok;});return sessionRestore;
+  }
+  async function restoreSessionOnce(){
+    if(!await sessionConfig())return false;
+    const key=loadSessionKey();if(!key)return false;
+    try{await sessionRpc('check',{},key);setSessionConnected(key);setStatus('Google Drive 로그인 유지됨 · 동기화 준비','ok');return true;}
+    catch(e){if(e.status===401)clearPersistentSession();else setStatus('저장된 Drive 세션 확인 실패 · 다시 시도해 주세요','warn');return false;}
+  }
+  async function establishPersistentSession(accessToken){
+    if(!accessToken||sessionReady||!await sessionConfig())return false;
+    try{
+      const key=newSessionKey();await sessionRpc('open',{googleAccessToken:accessToken},key);
+      setSessionConnected(key);setStatus('Google Drive 연결됨 · 다음 접속부터 자동 로그인','ok');return true;
+    }catch(e){setStatus('Google Drive 연결됨 · 로그인 유지 서버 연결 실패: '+(e?.message||'오류'),'warn');return false;}
+  }
+  async function rpcResponse(action,args={}){
+    try{
+      const val=await sessionRpc(action,args);
+      if(val?.base64 && val.mime){
+        const s=atob(val.base64),b=new Uint8Array(s.length);for(let i=0;i<s.length;i++)b[i]=s.charCodeAt(i);
+        return new Response(b,{status:200,headers:{'Content-Type':val.mime}});
+      }
+      return new Response(JSON.stringify(val),{status:200,headers:{'Content-Type':'application/json'}});
+    }catch(e){
+      if(e.status===401){clearPersistentSession();token='';expiresAt=0;grantedScopeStr='';needsUserApproval=true;setStatus('로그인 유지 기간 만료 · Google 승인을 다시 해 주세요.','warn');if(ui)updatePanelHeader();}
+      return new Response(JSON.stringify({error:{message:e?.message||'세션 연결 실패'}}),{status:e.status>=400&&e.status<=599?e.status:503,headers:{'Content-Type':'application/json'}});
+    }
+  }
+  function persistentGet(url,options){
+    const u=new URL(url),method=options?.method||'GET';
+    if(u.origin!=='https://www.googleapis.com'||method!=='GET')throw new Error('지원하지 않는 Drive 세션 작업');
+    if(u.pathname==='/drive/v3/files/generateIds')return rpcResponse('generate');
+    if(u.pathname==='/drive/v3/files'){
+      const q=u.searchParams.get('q')||'';
+      if(q.includes("mimeType = 'application/vnd.google-apps.folder'"))return rpcResponse('folder');
+      return rpcResponse('list',{kind:q.includes(RECORDS_FILENAME)?'records':'photos',pageToken:u.searchParams.get('pageToken')||''});
+    }
+    const m=u.pathname.match(/^\/drive\/v3\/files\/([A-Za-z0-9_-]+)$/);
+    if(m)return rpcResponse(u.searchParams.get('alt')==='media'?'media':'meta',{id:m[1]});
+    throw new Error('지원하지 않는 Drive 세션 작업');
+  }
+  async function blobBase64(blob){
+    return await new Promise((resolve,reject)=>{const reader=new FileReader();reader.onload=()=>resolve(String(reader.result).split(',')[1]);reader.onerror=reject;reader.readAsDataURL(blob);});
+  }
+
   function readHashFolder() {
     try {
       const hash = new URLSearchParams(location.hash.replace(/^#/, ''));
@@ -923,6 +1009,7 @@
 
   function scheduleProactiveRefresh() {
     clearRefreshTimer();
+    if(sessionReady) return;
     const waitMs = Math.max(30000, expiresAt - Date.now() - 120000);
     refreshTimer = setTimeout(() => {
       if (!layerVisible || document.visibilityState !== 'visible') return;
@@ -940,7 +1027,7 @@
   }
 
   function connected() {
-    return !!token && Date.now() < expiresAt - 15000;
+    return sessionReady || (!!token && Date.now() < expiresAt - 15000);
   }
 
   function updateCountBadge() {
@@ -949,6 +1036,7 @@
 
   function disconnect(reason, keepHint) {
     const prevToken = token;
+    if(sessionReady || sessionKey){const key=sessionKey;void sessionRpc('close',{},key).catch(()=>{});clearPersistentSession();}
     clearRefreshTimer();
     cancelPickMode();
     syncAbort++;
@@ -1020,6 +1108,7 @@
         needsUserApproval = !writeOk;
         setAuthHint(true);
         scheduleProactiveRefresh();
+        if(writeOk) void establishPersistentSession(token);
         if (ui) updatePanelHeader();
 
         if (pendingWriteAction && writeOk) {
@@ -1079,6 +1168,7 @@
   }
 
   async function driveFetch(url, options) {
+    if (sessionReady) return persistentGet(url,options);
     if (!connected()) {
       needsUserApproval = true;
       setStatus('인증이 만료되었습니다. [Google 승인] 버튼으로 다시 연결하세요.', 'warn');
@@ -1107,7 +1197,7 @@
   }
 
   async function resolveTargetFolder() {
-    if (hashFolderOverride) return hashFolderOverride;
+    if (hashFolderOverride && !sessionReady) return hashFolderOverride;
     if (resolvedFolderId) return resolvedFolderId;
     const escaped = TARGET_FOLDER_NAME.replace(/\\/g, '\\\\').replace(/'/g, "\\'");
     const q = "mimeType = 'application/vnd.google-apps.folder' and name = '" + escaped + "' and trashed = false";
@@ -1153,6 +1243,11 @@
   }
 
   async function uploadRecordsDoc(folderId, doc) {
+    if(sessionReady){
+      const result=await sessionRpc('records',{doc});
+      if(result?.id)recordsFileId=result.id;
+      return result;
+    }
     const jsonText = JSON.stringify(doc, null, 2);
     if (!recordsFileId) {
       const existing = await findRecordsFile(folderId);
@@ -1343,6 +1438,10 @@
   }
 
   async function syncAll() {
+    if (!connected() && loadSessionKey()) {
+      await restorePersistentSession();
+      if(!connected() && loadSessionKey()){setStatus('로그인 유지 서버 확인 실패 · 새로고침으로 재시도','warn');return;}
+    }
     if (!connected() || !hasReadScope()) {
       requestAuth(hasAuthHint() && !silentTried, false);
       silentTried = true;
@@ -1527,6 +1626,12 @@
       }
     }
     const meta={id:entry.id,name:prepared.name,parents:[folderId],mimeType:prepared.mime};
+    if(sessionReady){
+      if(prepared.blob.size>16*1024*1024)throw new Error('사진이 16MB를 초과합니다.');
+      const result=await sessionRpc('photo',{id:entry.id,name:prepared.name,mime:prepared.mime,base64:await blobBase64(prepared.blob)});
+      if(result?.id!==entry.id||!result.parents?.includes(folderId)||Number(result.size)!==prepared.blob.size)throw new Error('업로드 결과 확인 실패. 재시도하여 확인하세요.');
+      return result;
+    }
     let response;
     if(prepared.blob.size<=5*1024*1024) {
       const boundary='gis_photo_'+makeUuid();
@@ -1561,6 +1666,10 @@
 
   async function uploadSelectedPhotos() {
     if(uploading || !uploadQueue.some(e=>!e.done)) return;
+    if(!connected() && loadSessionKey()){
+      await restorePersistentSession();
+      if(!connected() && loadSessionKey()){renderUploadQueue('로그인 유지 서버 연결 실패 · 다시 시도해 주세요.');return;}
+    }
     if(!connected() || !hasWriteScope()) {
       renderUploadQueue('Google 승인 후 [Drive 업로드]를 다시 눌러 주세요.');
       requestAuth(false,connected() && !hasWriteScope());
@@ -2425,7 +2534,7 @@
     ui.btnAdd.disabled = saving;
     ui.btnDisconnect.hidden = !isConn;
     ui.stats.textContent = '사진 ' + getFilteredPhotos().length + '장 · 직접기록 ' + getFilteredManuals().length + '건' +
-      (hasDirtyPending ? ' · 미저장 변경 있음' : '');
+      (hasDirtyPending ? ' · 미저장 변경 있음' : '') + (sessionReady ? ' · 로그인 유지' : '');
   }
 
   function installPanel() {
@@ -2554,6 +2663,7 @@
       return;
     }
     if (connected()) void syncAll();
+    else if(loadSessionKey()) { void syncAll(); }
     else {
       const useSilent = hasAuthHint() && !silentTried;
       silentTried = true;
@@ -2586,6 +2696,8 @@
       });
     }
 
+    // Restore the owner-scoped device session without any Google popup.
+    void restorePersistentSession().then(restored=>{if(restored && layerVisible)void syncAll();});
     // Quietly preload GIS SDK (no popup, no auth) so checkbox click triggers OAuth synchronously.
     loadSdk().then(() => { try { ensureTokenClient(); } catch {} }).catch(() => {});
 
@@ -2600,7 +2712,7 @@
       cancelPickMode();
       revokeAllCaches();
       token = '';
-      grantedScopeStr = '';
+      if(!sessionReady) grantedScopeStr = '';
       expiresAt = 0;
     });
   }
