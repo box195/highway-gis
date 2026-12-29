@@ -1,14 +1,14 @@
-// HIGHWAY-GIS FIELD PHOTOS & COORDINATE RECORDS MODULE (v3.0)
+// HIGHWAY-GIS FIELD PHOTOS & COORDINATE RECORDS MODULE (v3.1)
 // Independent coordinate-based layer backed by Google Drive API v3:
 // - READ_SCOPE  (drive.readonly): lists & reads existing field photos (originals never modified/deleted).
-// - WRITE_SCOPE (drive.file):     creates & updates ONLY the app-managed gis-field-records.json file.
+// - WRITE_SCOPE (drive.file):     creates new photo files and app-managed gis-field-records.json; never modifies existing photos.
 // - Never stores OAuth tokens, refresh tokens, client secrets, photo binaries, or real coordinates in repo code.
 // - Never substitutes filename or Drive created/modified time for actual capture timestamp.
 // - Zero facility linking: completely independent from manholes/handholes/other GIS layers.
 (function (root) {
   'use strict';
 
-  const VERSION = 'v3.0-field-records';
+  const VERSION = 'v3.1-mobile-photo-upload';
   const CLIENT_ID = '580980978883-famlfm07johm3pui3tfe3u88ohfjpe0p.apps.googleusercontent.com';
   const TARGET_FOLDER_NAME = 'GIS_현장기록';
   const RECORDS_FILENAME = 'gis-field-records.json';
@@ -300,6 +300,135 @@
     return out;
   }
 
+
+  // JPEG compression preserves the original EXIF TIFF data (including exact GPS rationals,
+  // capture timestamps, offsets, altitude and camera tags). Only display geometry is changed.
+  function jpegExifSegment(buffer) {
+    const b = new Uint8Array(buffer);
+    if (b.length < 4 || b[0] !== 255 || b[1] !== 216) return null;
+    let p = 2, found = null, unsafe = false, extraApp1 = false;
+    while (p + 4 <= b.length && b[p] === 255) {
+      while (p < b.length && b[p] === 255) p++;
+      const marker = b[p++];
+      if (marker === 0xda || marker === 0xd9) break;
+      if (marker === 1 || (marker >= 0xd0 && marker <= 0xd7)) continue;
+      const len = b[p] * 256 + b[p + 1];
+      if (len < 2 || p + len > b.length) throw new Error('JPEG 메타데이터 손상');
+      if (marker === 0xe1) {
+        const exif = b[p+2] === 69 && b[p+3] === 120 && b[p+4] === 105 && b[p+5] === 102 && b[p+6] === 0 && b[p+7] === 0;
+        if (exif && !found) found = b.slice(p-2, p+len);
+        else if (exif) unsafe = true;
+        else {
+          extraApp1 = true;
+          const extra = new TextDecoder().decode(b.subarray(p+2,p+len));
+          if (/MotionPhoto|MicroVideo|GDepth|HDRGainMap/i.test(extra)) unsafe = true;
+        }
+      }
+      // MPF/multi-picture JPEG can contain additional image data; keep original.
+      if (marker === 0xe2 && b[p+2] === 77 && b[p+3] === 80 && b[p+4] === 70 && b[p+5] === 0) unsafe = true;
+      p += len;
+    }
+    return { segment: found, unsafe, extraApp1 };
+  }
+
+  function updateExifGeometry(segment, width, height) {
+    const out = segment.slice(), v = new DataView(out.buffer);
+    const t = 10;
+    const endian = v.getUint16(t), le = endian === 0x4949;
+    if ((!le && endian !== 0x4d4d) || v.getUint16(t+2, le) !== 42) throw new Error('EXIF 형식 오류');
+    const bounds = (off, n) => {
+      if (!Number.isInteger(off) || off < t || off+n > out.length) throw new Error('EXIF 범위 오류');
+    };
+    const u16 = off => { bounds(off,2); return v.getUint16(off,le); };
+    const u32 = off => { bounds(off,4); return v.getUint32(off,le); };
+    const walk = (rel, isExif) => {
+      if (!rel) throw new Error('EXIF 주소 오류');
+      const start=t+rel, count=u16(start);
+      if (count>1024) throw new Error('EXIF 항목 오류');
+      bounds(start+2, count*12+4);
+      let exifPtr=0;
+      for(let i=0;i<count;i++) {
+        const o=start+2+i*12, tag=u16(o), type=u16(o+2), n=u32(o+4);
+        if (!isExif && tag===0x8769 && type===4 && n===1) exifPtr=u32(o+8);
+        const value = !isExif && tag===0x0112 ? 1 :
+          ((!isExif && tag===0x0100) || (isExif && tag===0xa002)) ? width :
+          ((!isExif && tag===0x0101) || (isExif && tag===0xa003)) ? height : null;
+        if (value!==null) {
+          if(n!==1 || (type!==3 && type!==4)) throw new Error('EXIF 방향/크기 형식 오류');
+          if(type===3) v.setUint16(o+8,value,le);
+          else v.setUint32(o+8,value,le);
+        }
+      }
+      // Remove the obsolete embedded preview from the visible IFD chain (not GPS/EXIF).
+      if(!isExif) v.setUint32(start+2+count*12,0,le);
+      if(!isExif && exifPtr) walk(exifPtr,true);
+    };
+    walk(u32(t+4),false);
+    return out;
+  }
+
+  function insertExif(jpeg, segment) {
+    const bytes = new Uint8Array(jpeg);
+    if (bytes[0]!==255 || bytes[1]!==216) throw new Error('JPEG 압축 실패');
+    const output = new Uint8Array(bytes.length+segment.length);
+    output.set(bytes.subarray(0,2));
+    output.set(segment,2);
+    output.set(bytes.subarray(2),segment.length+2);
+    return output;
+  }
+
+  function sameCaptureExif(a,b) {
+    return ['dateTimeOriginal','offsetTimeOriginal','dateTimeDigitized','dateTime'].every(k=>a[k]===b[k]) &&
+      JSON.stringify(a.gps || null)===JSON.stringify(b.gps || null);
+  }
+
+  async function compressFieldPhoto(file) {
+    const mime = file.type || (/\.jpe?g$/i.test(file.name) ? 'image/jpeg' :
+      /\.heic$/i.test(file.name) ? 'image/heic' : /\.heif$/i.test(file.name) ? 'image/heif' :
+      /\.png$/i.test(file.name) ? 'image/png' : /\.webp$/i.test(file.name) ? 'image/webp' :
+      /\.gif$/i.test(file.name) ? 'image/gif' : /\.bmp$/i.test(file.name) ? 'image/bmp' : '');
+    if (!/^image\//i.test(mime)) throw new Error('사진 파일만 업로드할 수 있습니다.');
+    const original = (reason, exif) => ({blob:file, name:file.name, mime, reason, exif});
+    if (mime !== 'image/jpeg' && mime !== 'image/jpg') return original('원본 형식 유지 (메타데이터 보호)',null);
+    let bitmap, imageUrl, canvas;
+    try {
+      const source=await file.arrayBuffer();
+      const info=jpegExifSegment(source), exif=parseExif(source);
+      if (!info || info.unsafe || exif.notes.length || (info.segment && !exif.found) || (info.extraApp1 && (!exif.gps || !exif.dateTimeOriginal))) return original('EXIF 안전 확인 불가로 원본 유지',exif);
+      if (typeof root.createImageBitmap==='function') {
+        try { bitmap=await root.createImageBitmap(file,{imageOrientation:'from-image'}); } catch {}
+      }
+      if (!bitmap) {
+        imageUrl=URL.createObjectURL(file);
+        bitmap=await new Promise((resolve,reject)=>{
+          const img=new Image(); img.onload=()=>resolve(img); img.onerror=reject; img.src=imageUrl;
+        });
+      }
+      const w=bitmap.naturalWidth || bitmap.width, h=bitmap.naturalHeight || bitmap.height;
+      if(!w || !h) throw new Error('사진 해상도 확인 실패');
+      const scale=Math.min(1,1920/Math.max(w,h));
+      const width=Math.max(1,Math.round(w*scale)), height=Math.max(1,Math.round(h*scale));
+      canvas=document.createElement('canvas'); canvas.width=width; canvas.height=height;
+      const ctx=canvas.getContext('2d'); if(!ctx) throw new Error('압축 미지원');
+      ctx.drawImage(bitmap,0,0,width,height);
+      let blob=await new Promise((resolve,reject)=>canvas.toBlob(b=>b?resolve(b):reject(new Error('JPEG 변환 실패')),'image/jpeg',0.8));
+      if(info.segment) {
+        const output=insertExif(await blob.arrayBuffer(),updateExifGeometry(info.segment,width,height));
+        const check=parseExif(output.buffer);
+        if(!check.found || check.notes.length || !sameCaptureExif(exif,check)) return original('GPS/촬영정보 검증 실패로 원본 유지',exif);
+        blob=new Blob([output],{type:'image/jpeg'});
+      }
+      if(blob.size>=file.size) return original('기존 파일이 이미 작아 원본 유지',exif);
+      return {blob,name:file.name,mime:'image/jpeg',reason:'압축 완료',exif};
+    } catch {
+      return original('압축 미지원 또는 메타데이터 오류로 원본 유지',null);
+    } finally {
+      if(bitmap && typeof bitmap.close==='function') bitmap.close();
+      if(imageUrl) URL.revokeObjectURL(imageUrl);
+      if(canvas) {canvas.width=1; canvas.height=1;}
+    }
+  }
+
   // ---------------- Shared records schema normalization & conflict-safe merge ----------------
 
   function emptyRecordsDoc() {
@@ -567,7 +696,8 @@
     detectDuplicates,
     groupPhotos,
     filterRecords,
-    isImageDriveFile
+    isImageDriveFile,
+    jpegExifSegment, updateExifGeometry, insertExif, sameCaptureExif, compressFieldPhoto
   };
 
   if (!root.document) {
@@ -1259,6 +1389,139 @@
     } finally {
       if (myRun === syncAbort) syncing = false;
       if (ui) updatePanelHeader();
+    }
+  }
+
+
+  // Uploads are explicit, sequential and limited to new files in the existing photo folder.
+  let uploadQueue = [], uploading = false, uploadFolderId = '';
+  function renderUploadQueue(message) {
+    if(!ui) return;
+    ui.uploadStatus.textContent = message || (uploadQueue.length ? uploadQueue.length+'장 선택됨' : '사진을 선택하면 이 폴더에만 저장합니다.');
+    ui.uploadList.replaceChildren();
+    for(const entry of uploadQueue) {
+      el('div',{className:'gp-meta',text:entry.file.name+' · '+(entry.status || formatBytes(entry.file.size))},ui.uploadList);
+    }
+    ui.uploadGo.disabled=uploading || !uploadQueue.some(x=>!x.done) || authPending;
+    ui.uploadPick.disabled=uploading;
+    ui.uploadClear.disabled=uploading;
+    ui.btnDisconnect.disabled=uploading;
+    ui.btnSync.disabled=uploading || syncing || authPending || !connected();
+  }
+
+  async function checkedUploadFolder() {
+    const id = await resolveTargetFolder();
+    const resp=await driveFetch(API+'/files/'+encodeURIComponent(id)+'?supportsAllDrives=true&fields=id,name,mimeType,trashed,capabilities(canAddChildren)');
+    const info=await resp.json().catch(()=>({}));
+    if(!resp.ok || info.trashed || info.name!==TARGET_FOLDER_NAME || info.mimeType!=='application/vnd.google-apps.folder')
+      throw new Error('기존 '+TARGET_FOLDER_NAME+' 폴더를 확인할 수 없습니다.');
+    if(info.capabilities?.canAddChildren===false) throw new Error('현재 Google 계정에 사진 추가 권한이 없습니다.');
+    return id;
+  }
+
+  async function getCreatedPhoto(id,folderId) {
+    const res=await driveFetch(API+'/files/'+encodeURIComponent(id)+'?supportsAllDrives=true&fields=id,name,parents,size');
+    if(res.status===404) return null;
+    if(!res.ok) throw new Error('업로드 확인 실패 (HTTP '+res.status+')');
+    const data=await res.json();
+    if(!data.parents?.includes(folderId)) throw new Error('저장 위치 확인 실패');
+    return data;
+  }
+
+  async function createFieldPhoto(entry, prepared, folderId) {
+    // A pre-generated file ID makes retries safe even if a mobile connection drops.
+    if(!entry.id) {
+      const generated=await driveFetch(API+'/files/generateIds?count=1&space=drive&type=files');
+      const json=await generated.json().catch(()=>({}));
+      if(!generated.ok || !json.ids?.[0]) throw new Error('파일 ID 생성 실패 (HTTP '+generated.status+')');
+      entry.id=json.ids[0]; entry.folderId=folderId;
+    } else {
+      if(entry.folderId!==folderId) throw new Error('선택한 저장 폴더가 변경되었습니다. 다시 선택하세요.');
+      const existing=await getCreatedPhoto(entry.id,folderId);
+      if(existing) {
+        if(Number(existing.size)!==prepared.blob.size) throw new Error('기존 업로드 용량 확인 실패');
+        return existing;
+      }
+    }
+    const meta={id:entry.id,name:prepared.name,parents:[folderId],mimeType:prepared.mime};
+    let response;
+    if(prepared.blob.size<=5*1024*1024) {
+      const boundary='gis_photo_'+makeUuid();
+      const body=new Blob([
+        '--'+boundary+'\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n'+JSON.stringify(meta),
+        '\r\n--'+boundary+'\r\nContent-Type: '+prepared.mime+'\r\n\r\n',
+        prepared.blob,'\r\n--'+boundary+'--\r\n'
+      ]);
+      response=await driveFetch(UPLOAD_API+'?uploadType=multipart&supportsAllDrives=true&fields=id,name,parents,size',{
+        method:'POST',headers:{'Content-Type':'multipart/related; boundary='+boundary},body
+      });
+    } else {
+      const session=await driveFetch(UPLOAD_API+'?uploadType=resumable&supportsAllDrives=true&fields=id,name,parents,size',{
+        method:'POST',headers:{'Content-Type':'application/json; charset=UTF-8','X-Upload-Content-Type':prepared.mime,'X-Upload-Content-Length':String(prepared.blob.size)},body:JSON.stringify(meta)
+      });
+      const location=session.headers.get('Location');
+      if(!session.ok || !location) throw new Error('대용량 업로드 준비 실패 (HTTP '+session.status+')');
+      const url=new URL(location);
+      if(url.origin!=='https://www.googleapis.com' || !url.pathname.startsWith('/upload/drive/')) throw new Error('Drive 업로드 주소 확인 실패');
+      response=await driveFetch(url.href,{method:'PUT',headers:{'Content-Type':prepared.mime},body:prepared.blob});
+    }
+    if(response.status===409) {
+      const existing=await getCreatedPhoto(entry.id,folderId);
+      if(existing && Number(existing.size)===prepared.blob.size) return existing;
+      throw new Error('중복 업로드 확인 필요');
+    }
+    const data=await response.json().catch(()=>({}));
+    if(!response.ok) throw new Error('Drive 업로드 실패 (HTTP '+response.status+'): '+(data.error?.message || response.statusText));
+    if(data.id!==entry.id || !data.parents?.includes(folderId) || Number(data.size)!==prepared.blob.size) throw new Error('업로드 결과 확인 실패. 재시도하여 확인하세요.');
+    return data;
+  }
+
+  async function uploadSelectedPhotos() {
+    if(uploading || !uploadQueue.some(e=>!e.done)) return;
+    if(!connected() || !hasWriteScope()) {
+      renderUploadQueue('Google 승인 후 [Drive 업로드]를 다시 눌러 주세요.');
+      requestAuth(false,connected() && !hasWriteScope());
+      return;
+    }
+    uploading=true;
+    renderUploadQueue('기존 '+TARGET_FOLDER_NAME+' 폴더 확인 중...');
+    let done=0, originalTotal=0, uploadedTotal=0;
+    try {
+      const folderId=await checkedUploadFolder();
+      if(uploadFolderId && uploadFolderId!==folderId) throw new Error('저장 폴더가 달라졌습니다. 사진을 다시 선택해 주세요.');
+      uploadFolderId=folderId;
+      for(const entry of uploadQueue) {
+        if(entry.done) continue;
+        entry.status='압축 중...'; renderUploadQueue('사진 처리 중...');
+        try {
+          const prepared=await compressFieldPhoto(entry.file);
+          entry.status=prepared.reason+' · '+formatBytes(entry.file.size)+' → '+formatBytes(prepared.blob.size)+' · 업로드 중';
+          renderUploadQueue('Google Drive에 업로드 중...');
+          await createFieldPhoto(entry,prepared,folderId);
+          entry.done=true;
+          done++; originalTotal+=entry.file.size; uploadedTotal+=prepared.blob.size;
+          const metadata=prepared.exif ? (prepared.exif.gps?'GPS 유지':'GPS 없음')+' · '+((prepared.exif.dateTimeOriginal || prepared.exif.dateTimeDigitized || prepared.exif.dateTime)?'촬영일 유지':'촬영일 없음') : '원본 메타데이터 유지/미확인';
+          entry.status='완료 · '+formatBytes(entry.file.size)+' → '+formatBytes(prepared.blob.size)+' · '+prepared.reason+' · '+metadata;
+        } catch(err) {
+          entry.status='실패 · '+(err?.message || String(err));
+          if(!connected()) break;
+        }
+      }
+      const remaining=uploadQueue.filter(e=>!e.done).length;
+      renderUploadQueue('업로드 '+done+'장 완료'+(done?' · '+formatBytes(originalTotal)+' → '+formatBytes(uploadedTotal):'')+(remaining?' · 미완료 '+remaining+'장 (다시 시도 가능)':''));
+      if(done) {
+        layerVisible=true;
+        if(layerCheckbox) layerCheckbox.checked=true;
+        renderLayer();
+        // Existing sync may still be loading; wait for it before refreshing the list.
+        for(let i=0;syncing && i<100;i++) await new Promise(r=>setTimeout(r,200));
+        if(!syncing && connected()) await syncAll();
+      }
+    } catch(err) {
+      renderUploadQueue('업로드 중단: '+(err?.message || String(err)));
+    } finally {
+      uploading=false;
+      if(ui) { ui.uploadGo.disabled=!uploadQueue.some(e=>!e.done) || authPending; ui.uploadPick.disabled=false; ui.uploadClear.disabled=false; ui.btnDisconnect.disabled=false; updatePanelHeader(); }
     }
   }
 
@@ -2074,7 +2337,8 @@
     const needWrite = isConn && !hasWriteScope();
     ui.btnAuth.hidden = isConn && !needsUserApproval && !needWrite;
     ui.btnAuth.textContent = needWrite ? '저장 권한 승인' : (isConn ? '계정 변경' : 'Google 승인');
-    ui.btnSync.disabled = syncing || authPending || !isConn;
+    ui.btnSync.disabled = uploading || syncing || authPending || !isConn;
+    if(ui.uploadGo) ui.uploadGo.disabled = uploading || authPending || !uploadQueue.some(e=>!e.done);
     ui.btnAdd.disabled = saving;
     ui.btnDisconnect.hidden = !isConn;
     ui.stats.textContent = '사진 ' + getFilteredPhotos().length + '장 · 직접기록 ' + getFilteredManuals().length + '건' +
@@ -2100,6 +2364,26 @@
       onclick: () => requestAuth(false, connected() && !hasWriteScope())
     }, topBar);
     const btnDisconnect = el('button', { type: 'button', className: 'gp-btn danger', text: '연결 해제', onclick: () => disconnect() }, topBar);
+
+    // Mobile-friendly multi-select; upload starts only on the explicit Drive upload button.
+    const uploadCard = el('div', {className:'gp-card'}, body);
+    el('strong', {text:'📷 현장사진 업로드'}, uploadCard);
+    el('div', {className:'gp-meta',text:'저장 폴더: GIS_현장기록 · JPEG 최대 1920px 자동 압축 · GPS/촬영일 보존'},uploadCard);
+    const uploadInput=el('input',{type:'file',accept:'image/*,.heic,.heif',multiple:true,hidden:true,'aria-label':'현장사진 파일 선택'},uploadCard);
+    const uploadRow=el('div',{className:'gp-row'},uploadCard);
+    const uploadPick=el('button',{type:'button',className:'gp-btn primary',text:'사진 선택',onclick:()=>uploadInput.click()},uploadRow);
+    const uploadGo=el('button',{type:'button',className:'gp-btn primary',text:'Drive 업로드',disabled:true,onclick:()=>void uploadSelectedPhotos()},uploadRow);
+    const uploadClear=el('button',{type:'button',className:'gp-btn',text:'선택 초기화',onclick:()=>{uploadQueue=[];uploadFolderId='';uploadInput.value='';renderUploadQueue();}},uploadRow);
+    const uploadStatus=el('div',{className:'gp-meta',role:'status','aria-live':'polite',text:'사진 여러 장을 한 번에 선택할 수 있습니다.'},uploadCard);
+    const uploadList=el('div',{style:'display:grid;gap:4px;max-height:140px;overflow:auto'},uploadCard);
+    uploadInput.addEventListener('change',()=>{
+      if(uploading) return;
+      const files=Array.from(uploadInput.files||[]);
+      if(!files.length) return;
+      uploadQueue=files.map(file=>({file,status:'대기',done:false,id:null}));uploadFolderId='';
+      uploadInput.value='';
+      renderUploadQueue();
+    });
 
     // Simplified Search UI ONLY: memo, dateFrom, dateTo, category, search button, reset button.
     const searchSection = el('div', { className: 'gp-card' }, body);
@@ -2164,9 +2448,11 @@
     ui = {
       panel, status, btnAdd, btnSync, btnAuth, btnDisconnect,
       searchSection, stats, detail, list,
+      uploadInput, uploadPick, uploadGo, uploadClear, uploadStatus, uploadList,
       lightbox, lbTitle, lbStatus, lbImg, lbMeta, lbPrev, lbNext
     };
     updatePanelHeader();
+    renderUploadQueue();
     renderList();
   }
 
@@ -2197,6 +2483,11 @@
     layerCheckbox = document.getElementById('layer-photos');
     countEl = document.getElementById('count-photos');
     manageBtn = document.getElementById('btn-photos-manage');
+    const uploadBtn = document.getElementById('btn-photos-upload');
+    if (uploadBtn) uploadBtn.addEventListener('click', e => {
+      e.preventDefault(); e.stopPropagation(); viewMode = 'list'; openPanel();
+      if (!uploading) ui.uploadInput.click();
+    });
     updateCountBadge();
 
     if (layerCheckbox) {
