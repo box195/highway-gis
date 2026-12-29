@@ -1,4 +1,4 @@
-// HIGHWAY-GIS FIELD PHOTOS & COORDINATE RECORDS MODULE (v3.1)
+// HIGHWAY-GIS FIELD PHOTOS & COORDINATE RECORDS MODULE (v3.2)
 // Independent coordinate-based layer backed by Google Drive API v3:
 // - READ_SCOPE  (drive.readonly): lists & reads existing field photos (originals never modified/deleted).
 // - WRITE_SCOPE (drive.file):     creates new photo files and app-managed gis-field-records.json; never modifies existing photos.
@@ -8,7 +8,7 @@
 (function (root) {
   'use strict';
 
-  const VERSION = 'v3.1-mobile-photo-upload';
+  const VERSION = 'v3.2-photo-upload-100kb';
   const CLIENT_ID = '580980978883-famlfm07johm3pui3tfe3u88ohfjpe0p.apps.googleusercontent.com';
   const TARGET_FOLDER_NAME = 'GIS_현장기록';
   const RECORDS_FILENAME = 'gis-field-records.json';
@@ -406,20 +406,46 @@
       }
       const w=bitmap.naturalWidth || bitmap.width, h=bitmap.naturalHeight || bitmap.height;
       if(!w || !h) throw new Error('사진 해상도 확인 실패');
-      const scale=Math.min(1,1920/Math.max(w,h));
-      const width=Math.max(1,Math.round(w*scale)), height=Math.max(1,Math.round(h*scale));
-      canvas=document.createElement('canvas'); canvas.width=width; canvas.height=height;
-      const ctx=canvas.getContext('2d'); if(!ctx) throw new Error('압축 미지원');
-      ctx.drawImage(bitmap,0,0,width,height);
-      let blob=await new Promise((resolve,reject)=>canvas.toBlob(b=>b?resolve(b):reject(new Error('JPEG 변환 실패')),'image/jpeg',0.8));
+      // Target includes the complete EXIF segment, not just encoded image bytes.
+      const target=100*1024, overhead=info.segment?.length || 0;
+      if(file.size<=target) return original('이미 100KB 이하로 원본 유지',exif);
+      const budget=Math.max(1000,target-overhead);
+      let longest=Math.min(1600,Math.max(w,h)), best=null, width=0,height=0;
+      canvas=document.createElement('canvas');
+      const encode=quality=>new Promise((resolve,reject)=>canvas.toBlob(b=>b?resolve(b):reject(new Error('JPEG 변환 실패')),'image/jpeg',quality));
+      for(let pass=0;pass<8;pass++){
+        const scale=Math.min(1,longest/Math.max(w,h));
+        width=Math.max(1,Math.round(w*scale));height=Math.max(1,Math.round(h*scale));
+        canvas.width=width;canvas.height=height;
+        const ctx=canvas.getContext('2d');if(!ctx)throw new Error('압축 미지원');
+        ctx.drawImage(bitmap,0,0,width,height);
+        const high=await encode(0.78);
+        if(high.size<=budget){best={blob:high,width,height};break;}
+        const minQuality=longest<=480?0.25:0.48;
+        const low=await encode(minQuality);
+        if(low.size<=budget){
+          // Choose the highest tested quality fitting this resolution and size budget.
+          let lo=minQuality,hi=0.78,fit=low;
+          for(let j=0;j<4;j++){
+            const q=(lo+hi)/2,b=await encode(q);
+            if(b.size<=budget){lo=q;fit=b;}else hi=q;
+          }
+          best={blob:fit,width,height};break;
+        }
+        if(!best || low.size<best.blob.size)best={blob:low,width,height};
+        if(longest<=320)break;
+        longest=Math.max(320,Math.floor(longest*Math.max(0.55,Math.min(0.85,Math.sqrt(budget/low.size)*0.92))));
+      }
+      if(!best)throw new Error('JPEG 변환 실패');
+      let blob=best.blob;
       if(info.segment) {
-        const output=insertExif(await blob.arrayBuffer(),updateExifGeometry(info.segment,width,height));
+        const output=insertExif(await blob.arrayBuffer(),updateExifGeometry(info.segment,best.width,best.height));
         const check=parseExif(output.buffer);
         if(!check.found || check.notes.length || !sameCaptureExif(exif,check)) return original('GPS/촬영정보 검증 실패로 원본 유지',exif);
         blob=new Blob([output],{type:'image/jpeg'});
       }
       if(blob.size>=file.size) return original('기존 파일이 이미 작아 원본 유지',exif);
-      return {blob,name:file.name,mime:'image/jpeg',reason:'압축 완료',exif};
+      return {blob,name:file.name,mime:'image/jpeg',reason:blob.size<=target?'100KB 목표 압축 완료':'EXIF 보존 우선 압축 (100KB 초과)',exif};
     } catch {
       return original('압축 미지원 또는 메타데이터 오류로 원본 유지',null);
     } finally {
@@ -2368,7 +2394,7 @@
     // Mobile-friendly multi-select; upload starts only on the explicit Drive upload button.
     const uploadCard = el('div', {className:'gp-card'}, body);
     el('strong', {text:'📷 현장사진 업로드'}, uploadCard);
-    el('div', {className:'gp-meta',text:'저장 폴더: GIS_현장기록 · JPEG 최대 1920px 자동 압축 · GPS/촬영일 보존'},uploadCard);
+    el('div', {className:'gp-meta',text:'저장 폴더: GIS_현장기록 · JPEG 약 100KB 목표 자동 압축 · GPS/촬영일 보존'},uploadCard);
     const uploadInput=el('input',{type:'file',accept:'image/*,.heic,.heif',multiple:true,hidden:true,'aria-label':'현장사진 파일 선택'},uploadCard);
     const uploadRow=el('div',{className:'gp-row'},uploadCard);
     const uploadPick=el('button',{type:'button',className:'gp-btn primary',text:'사진 선택',onclick:()=>uploadInput.click()},uploadRow);
