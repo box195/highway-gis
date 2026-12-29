@@ -1,4 +1,4 @@
-// HIGHWAY-GIS FIELD PHOTOS & COORDINATE RECORDS MODULE (v3.5)
+// HIGHWAY-GIS FIELD PHOTOS & COORDINATE RECORDS MODULE (v3.6)
 // Independent coordinate-based layer backed by Google Drive API v3:
 // - READ_SCOPE  (drive.readonly): lists & reads existing field photos (originals never modified/deleted).
 // - WRITE_SCOPE (drive.file):     creates new photo files and app-managed gis-field-records.json; never modifies existing photos.
@@ -8,7 +8,7 @@
 (function (root) {
   'use strict';
 
-  const VERSION = 'v3.5-gps-preflight-zip';
+  const VERSION = 'v3.6-original-file-picker';
   const CLIENT_ID = '580980978883-famlfm07johm3pui3tfe3u88ohfjpe0p.apps.googleusercontent.com';
   const TARGET_FOLDER_NAME = 'GIS_현장기록';
   const RECORDS_FILENAME = 'gis-field-records.json';
@@ -1667,6 +1667,7 @@
     ui.uploadGo.disabled=uploadBlocked();
     ui.gpsWarning.hidden=!gpsNeedsApproval()||checkingUploads;
     ui.uploadPick.disabled=uploading||checkingUploads;
+    ui.galleryPick.disabled=uploading||checkingUploads;
     ui.zipPick.disabled=uploading||checkingUploads;
     ui.uploadClear.disabled=uploading||checkingUploads;
     ui.btnDisconnect.disabled=uploading;
@@ -2643,24 +2644,46 @@
     const uploadCard = el('div', {className:'gp-card'}, body);
     el('strong', {text:'📷 현장사진 업로드'}, uploadCard);
     el('div', {className:'gp-meta',text:'저장 폴더: GIS_현장기록 · JPEG 약 100KB 목표 자동 압축 · GPS/촬영일 보존'},uploadCard);
-    const uploadInput=el('input',{type:'file',accept:'image/*,.heic,.heif',multiple:true,hidden:true,'aria-label':'현장사진 파일 선택'},uploadCard);
+    // Both images and ZIPs are supported here; standard mixed file selection also lets
+    // Android offer its general Documents/Recent UI instead of the image-only picker.
+    const uploadInput=el('input',{type:'file',accept:'image/*,application/zip,application/x-zip-compressed,.zip,.heic,.heif',multiple:true,hidden:true,'aria-label':'원본 파일 선택'},uploadCard);
+    const galleryInput=el('input',{type:'file',accept:'image/*,.heic,.heif',multiple:true,hidden:true,'aria-label':'갤러리 사진 선택'},uploadCard);
+    el('div',{className:'gp-meta',text:'안드로이드: 원본 파일 선택 → 시스템 파일 선택 창의 최근에서 바로 선택 (갤러리/내 파일로 다시 이동하지 않기). GPS 확인됨을 먼저 확인하세요.'},uploadCard);
     const zipInput=el('input',{type:'file',accept:'.zip,application/zip,application/x-zip-compressed',hidden:true,'aria-label':'원본 ZIP 파일 선택'},uploadCard);
     const uploadRow=el('div',{className:'gp-row'},uploadCard);
-    const uploadPick=el('button',{type:'button',className:'gp-btn primary',text:'사진 선택',onclick:()=>uploadInput.click()},uploadRow);
+    const uploadPick=el('button',{type:'button',className:'gp-btn primary',text:'원본 파일 선택',onclick:()=>uploadInput.click()},uploadRow);
+    const galleryPick=el('button',{type:'button',className:'gp-btn',text:'갤러리 선택',onclick:()=>galleryInput.click()},uploadRow);
     const zipPick=el('button',{type:'button',className:'gp-btn',text:'원본 ZIP 선택',onclick:()=>zipInput.click()},uploadRow);
     const uploadGo=el('button',{type:'button',className:'gp-btn primary',text:'Drive 업로드',disabled:true,onclick:()=>void uploadSelectedPhotos()},uploadRow);
-    const uploadClear=el('button',{type:'button',className:'gp-btn',text:'선택 초기화',onclick:()=>{uploadQueue=[];uploadFolderId='';uploadInput.value='';zipInput.value='';if(ui)ui.allowMissingGps.checked=false;renderUploadQueue();}},uploadRow);
+    const uploadClear=el('button',{type:'button',className:'gp-btn',text:'선택 초기화',onclick:()=>{uploadQueue=[];uploadFolderId='';uploadInput.value='';galleryInput.value='';zipInput.value='';if(ui)ui.allowMissingGps.checked=false;renderUploadQueue();}},uploadRow);
     const gpsWarning=el('div',{className:'gp-card',hidden:true},uploadCard);
-    el('div',{className:'gp-meta',text:'폰 브라우저가 기존 사진의 GPS를 제거할 수 있습니다. 내 파일 앱에서 원본 사진을 ZIP으로 압축한 뒤 원본 ZIP 선택을 사용하세요. 없는 좌표를 임의 생성하지 않습니다.'},gpsWarning);
+    el('div',{className:'gp-meta',text:'선택 단계에서 휴대폰이 GPS를 제거할 수 있습니다. 원본 파일 선택의 최근 화면에서 다시 선택해 보세요. 그래도 안 되면 원본 ZIP 선택을 사용하세요. 위치를 임의로 만들지 않습니다.'},gpsWarning);
     const missingLabel=el('label',{className:'gp-row'},gpsWarning);
     const allowMissingGps=el('input',{type:'checkbox','aria-label':'GPS 누락 사진도 업로드 허용'},missingLabel);
     el('span',{text:'GPS 누락 사진도 업로드 허용'},missingLabel);
     allowMissingGps.addEventListener('change',()=>{if(ui)ui.uploadGo.disabled=uploadBlocked();});
     const uploadStatus=el('div',{className:'gp-meta',role:'status','aria-live':'polite',text:'사진 여러 장을 한 번에 선택할 수 있습니다.'},uploadCard);
     const uploadList=el('div',{style:'display:grid;gap:4px;max-height:140px;overflow:auto'},uploadCard);
+    async function chooseOriginalInputs(files) {
+      if(uploading||checkingUploads||!files.length)return;
+      checkingUploads=true;renderUploadQueue('원본 파일 확인 중...');
+      try{
+        const images=[];
+        for(const file of files){
+          if(/\.zip$/i.test(file.name)||/^(?:application\/zip|application\/x-zip-compressed)$/i.test(file.type))images.push(...await unzipFieldPhotos(file));
+          else if(/^image\//i.test(file.type)||/\.(jpe?g|png|webp|heic|heif|gif|bmp|tiff?|avif)$/i.test(file.name)) images.push(file);
+          else throw Error('사진 또는 ZIP 파일만 선택해 주세요.');
+          if(images.length>250)throw Error('한 번에 사진 250장 이하로 선택해 주세요.');
+        }
+        checkingUploads=false;await setUploadFiles(images);
+      }catch(e){checkingUploads=false;renderUploadQueue('원본 파일 선택 실패: '+(e?.message||String(e)));}
+    }
     uploadInput.addEventListener('change',()=>{
-      if(uploading||checkingUploads) return;
       const files=Array.from(uploadInput.files||[]);uploadInput.value='';
+      void chooseOriginalInputs(files);
+    });
+    galleryInput.addEventListener('change',()=>{
+      const files=Array.from(galleryInput.files||[]);galleryInput.value='';
       if(files.length)void setUploadFiles(files);
     });
     zipInput.addEventListener('change',async()=>{
@@ -2734,7 +2757,7 @@
     ui = {
       panel, status, btnAdd, btnSync, btnAuth, btnDisconnect,
       searchSection, stats, detail, list,
-      uploadInput, uploadPick, zipPick, uploadGo, uploadClear, uploadStatus, uploadList, gpsWarning, allowMissingGps,
+      uploadInput, uploadPick, galleryInput, galleryPick, zipPick, uploadGo, uploadClear, uploadStatus, uploadList, gpsWarning, allowMissingGps,
       lightbox, lbTitle, lbStatus, lbImg, lbMeta, lbPrev, lbNext
     };
     updatePanelHeader();
