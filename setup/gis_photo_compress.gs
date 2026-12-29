@@ -112,7 +112,7 @@ var GisPhotoCodec = (function(){
     if(z.mpf.length)checkMpf(b,z.mpf[0]);
     return secondEnd;
   }
-  const staticSefTags=new Map([[0x0a01,'Image_UTC_Data'],[0x0aa1,'MCC_Data'],[0x0cc1,'Color_Display_P3'],[0x0cd2,'Photo_HDR_Info'],[0x0c61,'Camera_Capture_Mode_Info']]);
+  const staticSefTags=new Map([[0x0a01,'Image_UTC_Data'],[0x0aa1,'MCC_Data'],[0x0cc1,'Color_Display_P3'],[0x0cd2,'Photo_HDR_Info'],[0x0c61,'Camera_Capture_Mode_Info'],[0x0d21,'Camera_Scene_Info']]);
   function staticFrame(b){
     const end=primaryEnd(b);
     let bodyEnd=end,hdr=false;
@@ -125,9 +125,9 @@ var GisPhotoCodec = (function(){
     const v=new DataView(tail.buffer,tail.byteOffset,tail.byteLength);
     const dirLen=v.getUint32(n-8,true);
     const dir=n-8-dirLen;
-    check(dir>=8&&dirLen>=24&&dirLen<=72&&ascii(tail.subarray(dir,dir+4))==='SEFH','invalid SEF directory');
+    check(dir>=8&&dirLen>=24&&dirLen<=84&&ascii(tail.subarray(dir,dir+4))==='SEFH','invalid SEF directory');
     const version=v.getUint32(dir+4,true),count=v.getUint32(dir+8,true);
-    check(version>=101&&version<=107&&count>=1&&count<=5&&dirLen===12+12*count,'unsupported SEF version/count');
+    check(version>=101&&version<=107&&count>=1&&count<=6&&dirLen===12+12*count,'unsupported SEF version/count');
     const intervals=[],types=new Set();
     for(let i=0;i<count;i++){
       const d=dir+12+i*12,type=v.getUint16(d+2,true),prefix=v.getUint16(d,true),offset=v.getUint32(d+4,true),size=v.getUint32(d+8,true);
@@ -141,7 +141,7 @@ var GisPhotoCodec = (function(){
       check(data.length<=128&&!/MotionPhoto|SoundShot|ftyp|mdat|moov|mpv2|QDIO|SEFH|SEFT/i.test(ascii(data)),'unsupported SEF media data');
       // Only known still-image properties. Timestamp/country code are decimal data.
       // Some newer devices store short binary numeric flags for the other names.
-      if(type===0x0a01||type===0x0aa1)check(/^\d+\0?$/.test(ascii(data)),'invalid SEF time or country value');
+      if(type===0x0a01||type===0x0aa1||type===0x0d21)check(/^\d+\0?$/.test(ascii(data)),'invalid SEF time or country value');
       intervals.push([start,finish]);
     }
     intervals.sort((a,b)=>a[0]-b[0]);let p=0;
@@ -151,7 +151,7 @@ var GisPhotoCodec = (function(){
   }
   function staticTrailer(input){
     check(input.length>=4&&input.length<=16*1024*1024,'JPEG source size limit');
-    return staticFrame(Uint8Array.from(input,n=>n&255)).trailer.slice();
+    return staticFrame(new Uint8Array(input)).trailer.slice();
   }
   function isStaticSource(input){staticTrailer(input);return true;}
   function jpeg(bytes){
@@ -274,7 +274,17 @@ var GisPhotoCodec = (function(){
       b.setUint16(2,result.length-2,false);
       return result;
     }
-    return {signature:captureSignature,geometry};
+    function preview(){
+      // Accept only an actual bounded IFD1 JPEG in the original; do not invent pixels.
+      if(!thumbnail||![1,6,8].includes(orientation))return null;
+      const offset=thumbnail.tags.get(0x0201),length=thumbnail.tags.get(0x0202);
+      if(!offset||!length)return null;
+      const pos=number(offset),len=number(length);bounds(pos,len);
+      if(len<4||len>TARGET||pos+len!==bytes.length-base)return null;
+      if(thumbnail.tags.has(0x0112)&&number(thumbnail.tags.get(0x0112))!==orientation)return null;
+      const b=bytes.slice(base+pos,base+pos+len);return b;
+    }
+    return {signature:captureSignature,geometry,preview};
   }
   function scaleDown(img,factor){
     const w=Math.max(1,Math.round(img.width*factor)),h=Math.max(1,Math.round(img.height*factor));
@@ -296,14 +306,30 @@ var GisPhotoCodec = (function(){
     let p=2;for(const segment of segments){result.set(segment,p);p+=segment.length;}
     result.set(jpg.subarray(2),p);result.set(trailer,p+jpg.length-2);return result;
   }
+  function fastPreview(source,metadata){
+    try {
+      const thumb=metadata.preview();if(!thumb)return null;
+      const p=jpeg(thumb);
+      if(p.exif||p.frame.hdr||p.frame.trailer.length||
+          Math.max(p.dim.width,p.dim.height)<512||
+          p.dim.width>source.dim.width||p.dim.height>source.dim.height||
+          Math.abs(p.dim.width/p.dim.height-source.dim.width/source.dim.height)>0.02)return null;
+      const exif=metadata.geometry(p.dim.width,p.dim.height);
+      if(p.icc.length&&(p.icc.length!==source.icc.length||!p.icc.every((x,i)=>same(x,source.icc[i]))))return null;
+      const out=pack(thumb,[exif,...(p.icc.length?[]:source.icc)],source.frame.trailer);
+      if(out.length>TARGET)return null;
+      return out;
+    }catch(_){return null;}
+  }
   function compress(input){
     check(input.length>=4&&input.length<=MAX_INPUT,'input exceeds server compression size limit');
-    const src=Uint8Array.from(input,b=>b&255),original=jpeg(src);
+    const src=new Uint8Array(input),original=jpeg(src);
     check(original.exif,'GPS EXIF missing');
     const metadata=tiff(original.exif);
     const minimum=Math.min(700,Math.max(original.dim.width,original.dim.height));
     check(Math.max(original.dim.width,original.dim.height)>=560,'original image below minimum size');
     if(src.length<=TARGET)return src; // already verified, no recompression needed
+    const quick=fastPreview(original,metadata);if(quick)return quick;
     let image=GisJpegCodec.decode(src.subarray(0,original.frame.end),{useTArray:true,formatAsRGBA:true,tolerantDecoding:false,maxResolutionInMP:16,maxMemoryUsageInMB:128,targetLong:1280});
     check(image.sourceWidth===original.dim.width&&image.sourceHeight===original.dim.height,'decoded geometry mismatch');
     for(let pass=0;pass<4;pass++){
@@ -331,15 +357,17 @@ var GisPhotoCodec = (function(){
   }
   function verify(originalInput,resultInput){
     check(originalInput.length<=MAX_INPUT&&resultInput.length<=TARGET,'JPEG exceeds size limit');
-    const a=Uint8Array.from(originalInput,n=>n&255),b=Uint8Array.from(resultInput,n=>n&255);
+    const a=new Uint8Array(originalInput),b=new Uint8Array(resultInput);
     const source=jpeg(a),out=jpeg(b);
     check(source.exif&&out.exif,'EXIF required');
     const original=tiff(source.exif),result=tiff(out.exif);
     check(original.signature===result.signature&&same(source.frame.trailer,out.frame.trailer),'capture or static SEF metadata mismatch');
     if(!same(a,b)){
       check(!out.frame.hdr,'compressed output must be ordinary SDR JPEG');
-      check(Math.max(out.dim.width,out.dim.height)>=Math.min(700,Math.max(source.dim.width,source.dim.height))&&out.dim.width<=source.dim.width&&out.dim.height<=source.dim.height,'compressed image dimensions outside acceptable bounds');
-      check(Math.abs(out.dim.width/out.dim.height-source.dim.width/source.dim.height)<0.01,'aspect ratio changed');
+      const small=Math.max(out.dim.width,out.dim.height)<Math.min(700,Math.max(source.dim.width,source.dim.height));
+      if(small){const quick=fastPreview(source,original);check(quick&&same(quick,b),'small result is not the exact original camera preview');}
+      check(out.dim.width<=source.dim.width&&out.dim.height<=source.dim.height,'compressed image dimensions outside acceptable bounds');
+      check(Math.abs(out.dim.width/out.dim.height-source.dim.width/source.dim.height)<(small?0.02:0.01),'aspect ratio changed');
       check(same(out.exif,original.geometry(out.dim.width,out.dim.height)),'unexpected EXIF byte differences');
       check(source.icc.length===out.icc.length&&source.icc.every((x,i)=>same(x,out.icc[i])),'color profile mismatch');
     }
@@ -347,5 +375,5 @@ var GisPhotoCodec = (function(){
     check(decoded.sourceWidth===out.dim.width&&decoded.sourceHeight===out.dim.height,'result decode geometry mismatch');
     return true;
   }
-  return {compress,verify,isStaticSource,staticTrailer,hasHdrGainMap:(input)=>staticFrame(Uint8Array.from(input,n=>n&255)).hdr};
+  return {compress,verify,isStaticSource,staticTrailer,hasHdrGainMap:(input)=>staticFrame(new Uint8Array(input)).hdr};
 })();
