@@ -116,7 +116,8 @@ test('convertLegacyOverridesToPhotos migrates v1/v2 keys losslessly without coor
 test('UI simplification, dual-scope auth, and zero secrets/facility-linking invariants', () => {
   assert.ok(html.includes('id="layer-photos"'));
   assert.ok(html.includes('id="btn-photos-manage"'));
-  assert.ok(html.includes('./data/drive-photos.js?v=20261223-v3'));
+  const version=source.match(/const VERSION = '([^']+)'/)[1];
+  assert.match(html,new RegExp('./data/drive-photos\\.js\\?v=\\d{8}-'+version.replace(/\./g,'\\.')));
 
   // Dual scope (read + minimal file write)
   assert.ok(source.includes('https://www.googleapis.com/auth/drive.readonly'));
