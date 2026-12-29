@@ -212,6 +212,7 @@ function inboxSameTrailer_(a,b){
 function inboxBytes_(f,token,max){
   if(Number(f.size)<4||Number(f.size)>max)return null;
   const r=request_(url_(API+'/files/'+f.id,{alt:'media',supportsAllDrives:true}),token);
+  if(r.getResponseCode()===429||r.getResponseCode()>=500)throw Error('Temporary Drive media error');
   if(r.getResponseCode()!==200)return null;
   const b=r.getContent();
   if(b.length!==Number(f.size)||b.length>max||!inboxStatic_(b))return null;
@@ -231,7 +232,7 @@ function inboxUnchangedSource_(a,b,parent){
 }
 // Owner opt-in only. "trashed" means the inbox copy is moved to Drive Trash,
 // not permanently erased. Never call this for a target root photo.
-function inboxCleanup_(src,v,c,key,token){
+function inboxCleanup_(src,v,c,key,token,rawProof=null){
   if(c.props.getProperty('PHOTO_INBOX_CLEANUP')!=='on')return 'disabled';
   if(!v.verified)return 'retained';
   try{
@@ -241,7 +242,7 @@ function inboxCleanup_(src,v,c,key,token){
     if(!out||inboxSha_(out)!==v.sha)return 'retained';
     let fresh=inboxMeta_(src.id,token);
     if(!inboxUnchangedSource_(src,fresh,c.inbox))return 'retained';
-    const raw=inboxBytes_(fresh,token,MAX_MEDIA);
+    const raw=rawProof||inboxBytes_(fresh,token,MAX_MEDIA);
     if(!raw||inboxDigest_(Utilities.DigestAlgorithm.MD5,raw)!==src.md5Checksum||inboxSha_(raw)!==v.sourceSha||!inboxSameTrailer_(raw,out))return 'retained';
     const outputNow=inboxOutput_(v,c,key,token);
     if(!inboxDirect_(outputNow,c.root)||String(outputNow.version)!==String(f.version)||outputNow.md5Checksum!==f.md5Checksum)return 'retained';
@@ -274,21 +275,21 @@ function inboxProcess_(p,src,c,token,folder){
       if(!output||output.length<4||output.length>INBOX_TARGET||GisPhotoCodec.verify(raw,output)!==true)throw Error('unsafe');
       compressed=Array.from(output,b=>b>127?b-256:b);
     }catch(_){return error_(422,'서버 압축 미지원 · 원본 보존 (필요시 브라우저 압축)');}
-    const put=inboxRpc_({...args,action:'inboxPut',base64:Utilities.base64Encode(compressed)},token,folder,raw);
+    const put=inboxRpc_({...args,action:'inboxPut',base64:Utilities.base64Encode(compressed)},token,folder,raw,c);
     if(!put.ok)return put;
   }
   // Re-download the actual stored result, not merely the compressor output.
-  const result=inboxRpc_({...args,action:'inboxResult'},token,folder);
+  const result=inboxRpc_({...args,action:'inboxResult'},token,folder,null,c);
   if(!result.ok)return result;
   try{
     const actual=Utilities.base64Decode(result.data.base64);
     if(actual.length!==result.data.size||actual.length>INBOX_TARGET||inboxSha_(actual)!==result.data.sha||GisPhotoCodec.verify(raw,actual)!==true)throw Error('unsafe');
   }catch(_){return error_(422,'서버 저장결과 GPS/촬영일 검증 실패 · 원본 보존');}
-  return inboxRpc_({...args,action:'inboxPublish',sha:result.data.sha},token,folder,raw);
+  return inboxRpc_({...args,action:'inboxPublish',sha:result.data.sha},token,folder,raw,c);
 }
 
-function inboxRpc_(p,token,folder,rawProof=null){
-  const c=inboxFolders_(token,folder);if(!c)return error_(409,'원본접수 폴더 설정이 필요합니다.');
+function inboxRpc_(p,token,folder,rawProof=null,knownFolders=null){
+  const c=knownFolders||inboxFolders_(token,folder);if(!c)return error_(409,'원본접수 폴더 설정이 필요합니다.');
   if(p.action==='inboxList'){
     const params={q:"'"+q_(c.inbox)+"' in parents and trashed = false and mimeType != 'application/vnd.google-apps.folder'",
       pageSize:50,orderBy:'createdTime',fields:'nextPageToken,files('+INBOX_FIELDS+')',supportsAllDrives:true,includeItemsFromAllDrives:true};
@@ -361,7 +362,7 @@ function inboxRpc_(p,token,folder,rawProof=null){
       }
       // Only newly reserved output is moved, and only after the browser's capture verification.
       v.verified=true;c.props.setProperty(key,JSON.stringify(v));
-      const cleanup=inboxCleanup_(fresh,v,c,key,token);
+      const cleanup=inboxCleanup_(fresh,v,c,key,token,original);
       return ok_({verified:true,size:v.size,cleanup,hdrReduced});
     }
     return error_(400,'Unknown inbox operation');
@@ -441,7 +442,7 @@ function main_(p){
   }
   return error_(400,'Unknown operation');
 }
-function doGet(){return output_({service:'GIS photo session',version:3,inbox:'server-compression',pairing:'single-use',privateOperations:'session required'});}
+function doGet(){return output_({service:'GIS photo session',version:4,inbox:'fast-camera-preview',pairing:'single-use',privateOperations:'session required'});}
 function doPost(e){
   try{
     const raw=e?.postData?.contents;
