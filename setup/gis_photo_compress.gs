@@ -1,6 +1,6 @@
 // Pure V8 bounded JPEG still compression. No external network, Drive, or device state.
 var GisPhotoCodec = (function(){
-  const TARGET=100*1024, MAX_INPUT=10*1024*1024, MAX_PIXELS=16_000_000;
+  const TARGET=100*1024, MAX_INPUT=10*1024*1024, MAX_PIXELS=16000000;
   const sizes={1:1,2:1,3:2,4:4,5:8,6:1,7:1,8:2,9:4,10:8,11:4,12:8,13:4};
   const check=(ok,message)=>{if(!ok)throw Error(message);};
   const same=(a,b)=>a.length===b.length&&a.every((n,i)=>n===b[i]);
